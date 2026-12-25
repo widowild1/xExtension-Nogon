@@ -132,9 +132,22 @@ done
 # ------------------------------------------------------------------------------
 log_section "2. Audit d'anonymisation (Secrets, PII, Domaines réels)"
 
-# Scan de détection pour emails réels (hors exemples standards RFC 2606)
-detected_emails=$(grep -rnEI "([a-zA-Z0-9_.+-]+@(?!example\.(com|org|net))[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)" . \
-    --exclude-dir=".git" --exclude-dir=".forgejo" 2>/dev/null || true)
+# Scan de détection pour emails réels (hors exemples standards RFC 2606) via Python (portable)
+detected_emails=$(python3 -c '
+import os, re
+pat = re.compile(r"[a-zA-Z0-9_.+-]+@(?!example\.(?:com|org|net)\b)[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+for root, dirs, files in os.walk("."):
+    dirs[:] = [d for d in dirs if d not in (".git", ".forgejo")]
+    for fname in files:
+        fpath = os.path.join(root, fname)
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                for i, line in enumerate(f, 1):
+                    for m in pat.finditer(line):
+                        print(f"{fpath}:{i}:{m.group(0)}")
+        except OSError:
+            pass
+' 2>/dev/null || true)
 
 if [[ -z "${detected_emails}" ]]; then
     log_pass "Aucune adresse e-mail personnelle détectée dans le code applicatif"
