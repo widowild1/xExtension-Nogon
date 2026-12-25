@@ -6,6 +6,8 @@
         if (!box) return;
 
         const statusUrl = box.getAttribute('data-status-url');
+        const msgQueueCount = box.getAttribute('data-i18n-queue-count') || 'article(s) en file d\'attente';
+        const msgLiveUpdate = box.getAttribute('data-i18n-live-update') || 'Actualisation en direct';
         const progressWrapper = document.getElementById('drain-progress-wrapper');
         const startWrapper = document.getElementById('drain-start-wrapper');
         const bar = document.getElementById('drain-bar');
@@ -31,7 +33,7 @@
 
         function updateUI(d) {
             if (queueSizeText && d.queue_size !== undefined) {
-                queueSizeText.textContent = d.queue_size + ' article(s) en file d\'attente';
+                queueSizeText.textContent = d.queue_size + ' ' + msgQueueCount;
             }
 
             if (d.running) {
@@ -44,12 +46,15 @@
                     bar.textContent = pct + '%';
                 }
                 if (statusText) {
-                    statusText.textContent = '⏳ En cours : ' + (d.processed || 0) + ' / ' + (d.total || 0) +
-                        ' articles (' + pct + '%) — ' + (d.rate || 0) + ' art/s — Reste ~' + (d.eta_min || 0) + ' min';
+                    statusText.textContent = '⏳ ' + (d.processed || 0) + ' / ' + (d.total || 0) +
+                        ' (' + pct + '%) — ' + (d.rate || 0) + ' art/s — ~' + (d.eta_min || 0) + ' min';
                 }
                 if (detailText) {
-                    detailText.innerHTML = '(+' + (d.sent || 0) + ' indexés | ' + (d.conflict || 0) + ' vus | ' +
-                        (d.failed || 0) + ' retry | ' + (d.dead || 0) + ' morts) — <em>Actualisation en direct</em>';
+                    detailText.textContent = '(+' + (d.sent || 0) + ' | ' + (d.conflict || 0) + ' (409) | ' +
+                        (d.failed || 0) + ' retry | ' + (d.dead || 0) + ' dead) — ';
+                    const em = document.createElement('em');
+                    em.textContent = msgLiveUpdate;
+                    detailText.appendChild(em);
                 }
             } else {
                 if (progressWrapper) progressWrapper.style.display = 'none';
@@ -69,9 +74,18 @@
             fetch(statusUrl, {
                 headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
             })
-            .then(function (res) { return res.json(); })
+            .then(function (res) {
+                if (!res.ok) {
+                    throw new Error('HTTP ' + res.status);
+                }
+                return res.json();
+            })
             .then(updateUI)
-            .catch(function () {});
+            .catch(function (err) {
+                if (window.console && typeof console.warn === 'function') {
+                    console.warn('Nogon drainStatus:', err);
+                }
+            });
         }
 
         poll();
