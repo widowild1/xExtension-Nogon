@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/lib/NogonUrlCleaner.php';
+
 final class NogonExtension extends Minz_Extension {
 
     private const DEFAULT_URL = 'http://127.0.0.1:4433';
@@ -272,10 +274,33 @@ final class NogonExtension extends Minz_Extension {
         $this->syncMarkedEntries(50);
     }
 
+    public static function sanitizeUsername(?string $user): string {
+        $sanitized = preg_replace('/[^A-Za-z0-9_.-]/', '_', (string)($user ?? '_'));
+        return ($sanitized !== null && $sanitized !== '') ? $sanitized : '_';
+    }
+
+    public function drainStatusPath(): string {
+        return DATA_PATH . '/nogon-drain-status-' . self::sanitizeUsername(Minz_User::name()) . '.json';
+    }
+
+    public function drainLogPath(): string {
+        return DATA_PATH . '/nogon-drain-' . self::sanitizeUsername(Minz_User::name()) . '.log';
+    }
+
+    private function buildOrigin(): string {
+        $parts = parse_url($this->getApiUrl());
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+            return '';
+        }
+        $origin = strtolower($parts['scheme']) . '://' . $parts['host'];
+        if (isset($parts['port'])) {
+            $origin .= ':' . $parts['port'];
+        }
+        return $origin;
+    }
+
     private function stateFilePath(): string {
-        $user = (string)(Minz_User::name() ?? '_');
-        $user = preg_replace('/[^A-Za-z0-9_.-]/', '_', $user) ?? '_';
-        return DATA_PATH . '/nogon-state-' . $user . '.json';
+        return DATA_PATH . '/nogon-state-' . self::sanitizeUsername(Minz_User::name()) . '.json';
     }
 
     /** @return array<string,string> */
@@ -459,9 +484,12 @@ final class NogonExtension extends Minz_Extension {
         $headers = [
             'Content-Type: application/json; charset=UTF-8',
             'Accept: application/json',
-            'Origin: https://nogon.mojo.ovh',
-            'User-Agent: FreshRSS-Nogon-Client/2.5.1',
+            'User-Agent: FreshRSS-Nogon-Client/2.6.0',
         ];
+        $origin = $this->buildOrigin();
+        if ($origin !== '') {
+            $headers[] = 'Origin: ' . $origin;
+        }
 
         $token = $this->getApiToken();
         if ($token !== '') {
@@ -517,9 +545,7 @@ final class NogonExtension extends Minz_Extension {
     }
 
     private function queuePath(): string {
-        $user = (string)(Minz_User::name() ?? '_');
-        $user = preg_replace('/[^A-Za-z0-9_.-]/', '_', $user) ?? '_';
-        return DATA_PATH . '/nogon-queue-' . $user . '.jsonl';
+        return DATA_PATH . '/nogon-queue-' . self::sanitizeUsername(Minz_User::name()) . '.jsonl';
     }
 
     /** @param array<string,mixed> $payload */
@@ -739,6 +765,23 @@ final class NogonExtension extends Minz_Extension {
     // FlareSolverr & Sécurité Anti-SSRF
     // ---------------------------------------------------------------------
 
+    private function isPublicIp(string $ip): bool {
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            return false;
+        }
+        // Vérifie aussi les adresses IPv4 mappées en IPv6 (ex: ::ffff:127.0.0.1)
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            $packed = @inet_pton($ip);
+            if ($packed !== false && strlen($packed) === 16 && substr($packed, 0, 12) === str_repeat("\x00", 10) . "\xff\xff") {
+                $v4 = @inet_ntop(substr($packed, 12, 4));
+                if ($v4 === false || !filter_var($v4, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /**
      * Valide qu'une URL ne cible pas une ressource locale ou un réseau privé (Anti-SSRF).
      */
@@ -753,24 +796,46 @@ final class NogonExtension extends Minz_Extension {
             return false;
         }
 
-        $host = strtolower($parts['host']);
-        if (in_array($host, ['localhost', '127.0.0.1', '::1'], true)
+        $host = trim(strtolower($parts['host']), '[]');
+        if ($host === ''
+            || in_array($host, ['localhost', '127.0.0.1', '::1', '0.0.0.0'], true)
             || str_ends_with($host, '.local')
             || str_ends_with($host, '.lan')
             || str_ends_with($host, '.internal')) {
             return false;
         }
 
-        $ip = filter_var($host, FILTER_VALIDATE_IP) ? $host : @gethostbyname($host);
-        if ($ip === false || $ip === $host && !filter_var($host, FILTER_VALIDATE_IP)) {
-            return false;
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            return $this->isPublicIp($host);
         }
 
-        return (bool)filter_var(
-            $ip,
-            FILTER_VALIDATE_IP,
-            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
-        );
+        $ips = [];
+        $records = @dns_get_record($host, DNS_A | DNS_AAAA);
+        if (is_array($records)) {
+            foreach ($records as $rec) {
+                if (isset($rec['ip'])) {
+                    $ips[] = $rec['ip'];
+                } elseif (isset($rec['ipv6'])) {
+                    $ips[] = $rec['ipv6'];
+                }
+            }
+        }
+
+        if ($ips === []) {
+            $fallbackIp = @gethostbyname($host);
+            if ($fallbackIp === false || $fallbackIp === $host) {
+                return false;
+            }
+            $ips[] = $fallbackIp;
+        }
+
+        foreach ($ips as $ip) {
+            if (!$this->isPublicIp($ip)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /** @return array{status:'ok'|'down'|'fail',html:?string} */
@@ -868,7 +933,10 @@ final class NogonExtension extends Minz_Extension {
         $token = $this->getApiToken();
         if ($token !== '') {
             $headers[] = 'Authorization: Bearer ' . $token;
-            $headers[] = 'Origin: https://nogon.mojo.ovh';
+            $origin = $this->buildOrigin();
+            if ($origin !== '') {
+                $headers[] = 'Origin: ' . $origin;
+            }
         }
 
         curl_setopt_array($ch, [
@@ -907,101 +975,11 @@ final class NogonExtension extends Minz_Extension {
     }
 
     // ---------------------------------------------------------------------
-    // Nettoyage des liens de tracking
+    // Nettoyage des liens de tracking (délégué à NogonUrlCleaner)
     // ---------------------------------------------------------------------
 
-    private const TRACKING_PARAMS = [
-        'fbclid', 'gclid', 'gclsrc', 'dclid', 'gbraid', 'wbraid', 'msclkid', 'yclid', 'twclid', 'ttclid',
-        'li_fat_id', 'igshid', 'igsh', 'mc_cid', 'mc_eid', '_hsenc', '_hsmi', 'hsctatracking', 'mkt_tok',
-        'vero_id', 'oly_enc_id', 'oly_anon_id', '__s', 'rb_clickid', 's_kwcid', 'ef_id', 'cmpid', 'ocid',
-        'spm', 'wt_mc', 'xtor', 'ref_src', 'ref_url', 'trk', 'trkid', '_ga', '_gl', 'at_medium', 'at_campaign',
-        'sr_share', 'soc_src', 'soc_trk', 'ncid', 'cid_source', 'feedburner', 'ito', 'sthash',
-    ];
-
-    private const TRACKING_PREFIXES = ['utm_', 'pk_', 'mtm_', 'matomo_', 'hmb_', 'trk_', 'pd_rd_', 'pf_rd_', 'itm_'];
-
-    private function isTrackingParam(string $key): bool {
-        $key = strtolower($key);
-        if (in_array($key, self::TRACKING_PARAMS, true)) {
-            return true;
-        }
-
-        foreach (self::TRACKING_PREFIXES as $prefix) {
-            if (strncmp($key, $prefix, strlen($prefix)) === 0) {
-                return true;
-            }
-        }
-
-        foreach (explode(',', strtolower($this->getExtraTrackingParams())) as $extra) {
-            $extra = trim($extra);
-            if ($extra === '') continue;
-
-            if (substr($extra, -1) === '*') {
-                $prefix = rtrim($extra, '*');
-                if ($prefix !== '' && strncmp($key, $prefix, strlen($prefix)) === 0) {
-                    return true;
-                }
-            } elseif ($key === $extra) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     public function cleanUrl(string $url, int $depth = 0): string {
-        $parts = parse_url($url);
-        if ($parts === false || !isset($parts['scheme'], $parts['host']) || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)) {
-            return $url;
-        }
-
-        $host = strtolower($parts['host']);
-        $path = $parts['path'] ?? '';
-        $query = $parts['query'] ?? '';
-
-        if ($depth < 2 && $query !== '') {
-            $target = null;
-            parse_str($query, $q);
-            if (in_array($host, ['www.google.com', 'google.com'], true) && $path === '/url') {
-                $target = $q['url'] ?? ($q['q'] ?? null);
-            } elseif (in_array($host, ['l.facebook.com', 'lm.facebook.com'], true) && $path === '/l.php') {
-                $target = $q['u'] ?? null;
-            }
-            if (is_string($target) && preg_match('~^https?://~i', $target) === 1) {
-                return $this->cleanUrl($target, $depth + 1);
-            }
-        }
-
-        if ($query !== '') {
-            $kept = [];
-            foreach (explode('&', $query) as $pair) {
-                if ($pair === '') continue;
-                $key = urldecode(explode('=', $pair, 2)[0]);
-                if (!$this->isTrackingParam($key)) {
-                    $kept[] = $pair;
-                }
-            }
-            $query = implode('&', $kept);
-        }
-
-        $fragment = $parts['fragment'] ?? '';
-        if ($fragment !== '' && preg_match('/^(xtor|utm_|ref=|ito=|xt=)/i', $fragment) === 1) {
-            $fragment = '';
-        }
-
-        $clean = $parts['scheme'] . '://';
-        if (isset($parts['user'])) {
-            $clean .= $parts['user'] . (isset($parts['pass']) ? ':' . $parts['pass'] : '') . '@';
-        }
-        $clean .= $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '') . $path;
-        if ($query !== '') {
-            $clean .= '?' . $query;
-        }
-        if ($fragment !== '') {
-            $clean .= '#' . $fragment;
-        }
-
-        return $clean;
+        return (new NogonUrlCleaner($this->getExtraTrackingParams()))->cleanUrl($url, $depth);
     }
 
     /** @return array{queued:int,done:bool} */
