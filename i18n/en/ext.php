@@ -6,6 +6,8 @@ return [
     'nogon' => [
         'api_url' => 'Nogon instance URL',
         'api_url_help' => 'Example: http://127.0.0.1:4433. Under Docker, use the host address, not localhost.',
+        'api_origin' => 'HTTP Origin header (CSRF, optional)',
+        'api_origin_help' => 'Leave blank to derive automatically from the Nogon URL. Useful if Nogon is reached via a local IP but requires its public domain as Origin (e.g. https://nogon.example.com).',
         'endpoint_path' => 'API Endpoint Path',
         'endpoint_path_help' => 'Default: /api/add (see your instance documentation at /api-docs).',
         'api_token' => 'API Token (Bearer Token)',
