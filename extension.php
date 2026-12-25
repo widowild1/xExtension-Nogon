@@ -59,6 +59,7 @@ final class NogonExtension extends Minz_Extension {
         $endpointPath = '/' . ltrim((string)Minz_Request::param('endpoint_path', ''), '/');
 
         $this->setUserConfigurationValue('api_url', $apiUrl !== '' ? $apiUrl : self::DEFAULT_URL);
+        $this->setUserConfigurationValue('api_origin', rtrim(trim((string)Minz_Request::param('api_origin', '')), '/'));
         $this->setUserConfigurationValue('endpoint_path', $endpointPath !== '/' ? $endpointPath : self::DEFAULT_ENDPOINT);
 
         // Si le champ est laissé vide, on conserve le token précédemment enregistré
@@ -89,6 +90,10 @@ final class NogonExtension extends Minz_Extension {
     public function getApiUrl(): string {
         $val = (string)$this->getUserConfigurationValue('api_url');
         return $val !== '' ? $val : self::DEFAULT_URL;
+    }
+
+    public function getApiOrigin(): string {
+        return trim((string)$this->getUserConfigurationValue('api_origin'));
     }
 
     public function getEndpointPath(): string {
@@ -288,6 +293,10 @@ final class NogonExtension extends Minz_Extension {
     }
 
     private function buildOrigin(): string {
+        $configured = $this->getApiOrigin();
+        if ($configured !== '') {
+            return rtrim($configured, '/');
+        }
         $parts = parse_url($this->getApiUrl());
         if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
             return '';
