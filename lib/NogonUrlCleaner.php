@@ -61,6 +61,49 @@ final class NogonUrlCleaner {
         return false;
     }
 
+    public static function isValidHttpUrl(string $url): bool {
+        $url = trim($url);
+        if ($url === '' || preg_match('/[\x00-\x20\x7F]/', $url)) {
+            return false;
+        }
+        $parts = parse_url($url);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])
+            || isset($parts['user']) || isset($parts['pass'])
+            || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)) {
+            return false;
+        }
+        $host = trim((string)$parts['host'], '[]');
+        if ($host === '' || str_contains($host, '%') || preg_match('/[\s\\\\\/@?#]/', $host)) {
+            return false;
+        }
+        if (isset($parts['port']) && ($parts['port'] < 1 || $parts['port'] > 65535)) {
+            return false;
+        }
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            return true;
+        }
+        if (function_exists('idn_to_ascii')) {
+            $asciiHost = idn_to_ascii($host);
+            if ($asciiHost === false) {
+                return false;
+            }
+            $host = $asciiHost;
+        }
+        if (!preg_match('/^[A-Za-z0-9.-]+$/', $host) || preg_match('/^[0-9.]+$/', $host)) {
+            return false;
+        }
+        $labels = explode('.', rtrim($host, '.'));
+        if (count($labels) < 2) {
+            return false;
+        }
+        foreach ($labels as $label) {
+            if ($label === '' || strlen($label) > 63 || str_starts_with($label, '-') || str_ends_with($label, '-')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public function cleanUrl(string $url, int $depth = 0): string {
         $parts = parse_url($url);
         if ($parts === false || !isset($parts['scheme'], $parts['host']) || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)) {

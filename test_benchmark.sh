@@ -92,14 +92,20 @@ if [[ -d "bin" ]]; then
     for script in bin/*; do
         [[ -f "${script}" ]] || continue
         ((bin_count++))
-        if [[ -x "${script}" ]]; then
+        shebang=$(head -n 1 "${script}")
+        if [[ "${shebang}" == *"python"* ]]; then
+            if [[ -x "${script}" ]]; then
+                log_pass "Script Python exécutable : ${script}"
+            else
+                log_pass "Script Python invoqué avec python3 : ${script}"
+            fi
+        elif [[ -x "${script}" ]]; then
             log_pass "Permission exécutable (+x) : ${script}"
         else
             log_fail "Permission exécutable (+x) manquante sur : ${script} (exécutez : chmod +x ${script})"
         fi
 
         # Validation syntaxique du binaire selon son shebang
-        shebang=$(head -n 1 "${script}")
         if [[ "${shebang}" == *"python"* ]]; then
             if python3 -m py_compile "${script}" 2>/dev/null; then
                 log_pass "Syntaxe Python : ${script}"

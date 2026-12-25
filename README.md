@@ -49,7 +49,7 @@ Une réponse de lot ambiguë n’est jamais considérée comme un succès. Les l
 - les URLs journalisées sont expurgées de leurs identifiants et paramètres ;
 - les tokens ne doivent pas être placés dans les arguments des commandes.
 
-La validation des URLs ne remplace pas un contrôle réseau de sortie pour FlareSolverr ; voir [docs/OPERATIONS.md](docs/OPERATIONS.md).
+La validation des URLs ne remplace pas un contrôle réseau de sortie pour FlareSolverr ; voir [docs/OPERATIONS.md](docs/OPERATIONS.md) et l’exemple `deploy/freshrss/nogon-egress-proxy.env`.
 
 ## Tests
 
@@ -58,7 +58,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -
 bash -n bin/nogon-eta bin/nogon-healthcheck.sh test_benchmark.sh
 ```
 
-`test_benchmark.sh` ajoute des contrôles de syntaxe, de permissions et de connectivité. Les tests d’intégration avec une instance réelle sont documentés dans [docs/OPERATIONS.md](docs/OPERATIONS.md).
+`test_benchmark.sh` ajoute des contrôles de syntaxe, de permissions et de connectivité. La CI Forgejo exécute la suite Python et les validations shell. Le workflow de mirror GitHub est volontairement manuel (`workflow_dispatch`). Les tests d’intégration avec une instance réelle sont documentés dans [docs/OPERATIONS.md](docs/OPERATIONS.md) et restent opt-in.
 
 ## Documentation
 

@@ -548,6 +548,9 @@ final class NogonExtension extends Minz_Extension {
         if ($this->isCleanTracking()) {
             $url = $this->cleanUrl($url);
         }
+        if (!NogonUrlCleaner::isValidHttpUrl($url)) {
+            return null;
+        }
 
         $tags = $this->buildTags($entry, $withLabels);
         $text = trim(html_entity_decode(strip_tags((string)$entry->content()), ENT_QUOTES | ENT_HTML5, 'UTF-8'));

@@ -15,7 +15,13 @@ class HealthcheckTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
 
-    def run_healthcheck(self, batch_response):
+    def run_healthcheck(
+        self,
+        batch_response,
+        stats_response='{"doc_count":1}',
+        search_response='{"total":1}',
+        batch_curl_error=False,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fake_bin = root / "bin"
@@ -56,9 +62,14 @@ for arg in "$@"; do
     esac
 done
 if [[ "$url" == */api/batch ]]; then
+    if [[ "$FAKE_BATCH_CURL_ERROR" == "1" ]]; then
+        exit 7
+    fi
     printf '%s' "$FAKE_BATCH_RESPONSE"
 elif [[ "$url" == */api/stats ]]; then
-    printf '%s' '{"doc_count":1}'
+    printf '%s' "$FAKE_STATS_RESPONSE"
+elif [[ "$url" == */api/search* ]]; then
+    printf '%s' "$FAKE_SEARCH_RESPONSE"
 else
     printf '200'
 fi
@@ -73,6 +84,9 @@ fi
                 "NOGON_BASE_URL": "http://nogon.test",
                 "NOGON_ORIGIN": "http://nogon.test",
                 "FAKE_BATCH_RESPONSE": batch_response,
+                "FAKE_STATS_RESPONSE": stats_response,
+                "FAKE_SEARCH_RESPONSE": search_response,
+                "FAKE_BATCH_CURL_ERROR": "1" if batch_curl_error else "0",
             })
             return subprocess.run(
                 ["bash", str(SCRIPT)],
@@ -95,6 +109,29 @@ fi
         )
         self.assertEqual(1, result.returncode, result.stdout + result.stderr)
         self.assertIn("Réponse inattendue", result.stdout)
+
+    def test_403_is_rejected(self):
+        result = self.run_healthcheck(
+            'HTTP/1.1 403 Forbidden\n\n{"error":"bad token"}'
+        )
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("Rejet HTTP 403", result.stdout)
+
+    def test_invalid_stats_and_search_are_rejected(self):
+        result = self.run_healthcheck(
+            'HTTP/1.1 400 Bad Request\n\n{"error":"empty batch"}',
+            stats_response="not-json",
+            search_response="not-json",
+        )
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("API de recherche indisponible", result.stdout)
+
+    def test_curl_failure_is_not_hidden(self):
+        result = self.run_healthcheck(
+            'HTTP/1.1 400 Bad Request\n\n{"error":"empty batch"}',
+            batch_curl_error=True,
+        )
+        self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

@@ -58,4 +58,4 @@ Les noms de fichiers utilisent `sanitizeUsername()`. Un suffixe `~<hash>` est aj
 
 ## Dead-letters
 
-`nogon-dead-<utilisateur>.jsonl` conserve le payload ou la ligne brute, la raison et, lorsque disponible, le code HTTP. Ces fichiers ne sont pas supprimés automatiquement par le worker.
+`nogon-dead-<utilisateur>.jsonl` conserve le payload ou la ligne brute, la raison et, lorsque disponible, le code HTTP. Les erreurs HTTP utilisent `reason: "http_<code>"` et peuvent contenir un champ `error` court et expurgé. Pour les anciennes lignes sans `reason`, la lecture déduit la raison du code HTTP sans modifier le fichier. Ces fichiers ne sont pas supprimés automatiquement par le worker.

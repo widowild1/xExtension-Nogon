@@ -1,11 +1,8 @@
 name: Security Audit & Mirror to GitHub
 
+# Le mirror GitHub est volontairement manuel : aucun push automatique sur main.
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - '*'
+  workflow_dispatch:
 
 jobs:
   security-and-lint:
