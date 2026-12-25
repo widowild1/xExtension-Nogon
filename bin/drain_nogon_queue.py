@@ -7,6 +7,7 @@ import time
 import glob
 import fcntl
 import hashlib
+import shutil
 import signal
 import subprocess
 import urllib.request
@@ -53,9 +54,21 @@ def write_status(data):
         pass
 
 
-def find_queue_files():
-    files = glob.glob(os.path.join(DATA_DIR, "nogon-queue-*.jsonl*"))
-    return sorted(f for f in files if not f.endswith((".lock", ".tmp", ".retry")))
+def discover_users():
+    """Retourne la liste des utilisateurs à traiter (NOGON_USER prioritaire, sinon découverte)."""
+    env_user = os.getenv("NOGON_USER", "").strip()
+    if env_user:
+        return [env_user]
+
+    users = set()
+    for path in glob.glob(os.path.join(DATA_DIR, "nogon-queue-*.jsonl*")):
+        if path.endswith((".lock", ".consume.lock", ".tmp", ".retry")):
+            continue
+        basename = os.path.basename(path)
+        m = re.match(r"^nogon-queue-(.+?)\.jsonl(?:\.(?:in|processing))?$", basename)
+        if m:
+            users.add(m.group(1))
+    return sorted(users)
 
 
 def count_lines_streaming(files):
@@ -149,10 +162,37 @@ def acquire_lock(lock_path, max_wait=60):
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return f
         except BlockingIOError:
+            if stop_event.is_set():
+                f.close()
+                sys.exit(0)
             print("[*] Verrou occupé par FreshRSS. Attente (2s)...")
-            time.sleep(2)
-    print(f"[-] Impossible d'acquérir le verrou après {max_wait}s.")
+            stop_event.wait(2)
+    f.close()
+    print(f"[-] Impossible d'acquérir le verrou après {max_wait}s ({lock_path}).")
     sys.exit(1)
+
+
+def rotate_incoming_to_processing(base_queue_file, write_lock_file, in_file, proc_file):
+    """
+    Renomme atomiquement la file active (.jsonl -> .in) sous verrou d'écriture court,
+    puis l'ajoute à .processing. FreshRSS peut ainsi continuer à écrire dans .jsonl sans blocage.
+    """
+    if os.path.isfile(base_queue_file) and not os.path.isfile(in_file):
+        wlock_fd = acquire_lock(write_lock_file, max_wait=15)
+        try:
+            if os.path.isfile(base_queue_file):
+                os.replace(base_queue_file, in_file)
+        finally:
+            fcntl.flock(wlock_fd, fcntl.LOCK_UN)
+            wlock_fd.close()
+
+    if os.path.isfile(in_file):
+        with open(in_file, "rb") as src, open(proc_file, "ab") as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+        try:
+            os.unlink(in_file)
+        except OSError:
+            pass
 
 
 
@@ -315,43 +355,45 @@ def iter_stream_batches(queue_files, max_items, max_bytes):
         yield cur_chunk
 
 
-def main():
-    initial_files = find_queue_files()
-    if not initial_files:
-        print("[+] Aucune file d'attente trouvée.")
-        write_status({"running": False, "processed": 0, "total": 0, "pct": 100.0, "message": "File d'attente vide"})
-        return
-
-    username = detect_username(initial_files)
+def drain_user(username):
     add_url, api_token = resolve_nogon_credentials(username)
     if not add_url or not api_token:
-        err = "Erreur critique : URL ou Jeton Nogon introuvable dans la configuration FreshRSS."
+        err = f"Erreur critique ({username}) : URL ou Jeton Nogon introuvable dans la configuration FreshRSS."
         print(f"[-] {err}")
         write_status({"running": False, "processed": 0, "total": 0, "pct": 0.0, "message": err})
-        sys.exit(1)
+        return False
 
     batch_url = build_batch_url(add_url)
     base_queue_file = os.path.join(DATA_DIR, f"nogon-queue-{username}.jsonl")
-    retry_tmp_file = base_queue_file + ".retry.tmp"
+    write_lock_file = base_queue_file + ".lock"
+    consume_lock_file = base_queue_file + ".consume.lock"
+    in_file = base_queue_file + ".in"
+    proc_file = base_queue_file + ".processing"
+    retry_tmp_file = proc_file + ".tmp"
     dead_letter_file = os.path.join(DATA_DIR, f"nogon-dead-{username}.jsonl")
-    lock_file = base_queue_file + ".lock"
 
     mode_str = f"batch={batch_url} (lot={BATCH_SIZE})" if USE_BATCH else f"unitaire={add_url}"
-    print(f"[*] Mode streaming | Cible : {mode_str} | workers={WORKERS}, delay={REQUEST_DELAY}s, origin={NOGON_ORIGIN}")
-    print(f"[*] Verrouillage : {lock_file}")
-    lock_fd = acquire_lock(lock_file, max_wait=60)
+    print(f"[*] Utilisateur={username} | Mode streaming | Cible : {mode_str} | workers={WORKERS}, delay={REQUEST_DELAY}s, origin={NOGON_ORIGIN}")
+    print(f"[*] Verrou consommateur : {consume_lock_file}")
+    consume_lock_fd = acquire_lock(consume_lock_file, max_wait=60)
 
     try:
-        queue_files = find_queue_files()
+        rotate_incoming_to_processing(base_queue_file, write_lock_file, in_file, proc_file)
+
+        if not os.path.isfile(proc_file):
+            print(f"[+] Aucune file d'attente à traiter pour {username}.")
+            write_status({"running": False, "processed": 0, "total": 0, "pct": 100.0, "message": "File d'attente vide"})
+            return True
+
+        queue_files = [proc_file]
         total = count_lines_streaming(queue_files)
         if total == 0:
-            for qf in queue_files:
-                try:
-                    os.unlink(qf)
-                except OSError:
-                    pass
+            try:
+                os.unlink(proc_file)
+            except OSError:
+                pass
             write_status({"running": False, "processed": 0, "total": 0, "pct": 100.0, "message": "Aucun article à traiter"})
-            return
+            return True
 
         write_status({
             "running": True, "processed": 0, "total": total, "pct": 0.0,
@@ -464,18 +506,13 @@ def main():
             retry_fh.close()
             dead_fh.close()
 
-        for qf in queue_files:
-            try:
-                os.unlink(qf)
-            except OSError:
-                pass
-
-        if os.path.isfile(retry_tmp_file):
-            if os.path.getsize(retry_tmp_file) > 0:
-                os.replace(retry_tmp_file, base_queue_file)
-            else:
+        # Remplacement atomique de .processing uniquement (jamais de suppression de .jsonl)
+        if os.path.isfile(retry_tmp_file) and os.path.getsize(retry_tmp_file) > 0:
+            os.replace(retry_tmp_file, proc_file)
+        else:
+            for tmp_path in (retry_tmp_file, proc_file):
                 try:
-                    os.unlink(retry_tmp_file)
+                    os.unlink(tmp_path)
                 except OSError:
                     pass
 
@@ -495,10 +532,29 @@ def main():
             "message": summary,
         })
         print(f"\n[+] {summary}")
+        return True
 
     finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        lock_fd.close()
+        fcntl.flock(consume_lock_fd, fcntl.LOCK_UN)
+        consume_lock_fd.close()
+
+
+def main():
+    users = discover_users()
+    if not users:
+        print("[+] Aucune file d'attente trouvée.")
+        write_status({"running": False, "processed": 0, "total": 0, "pct": 100.0, "message": "File d'attente vide"})
+        return
+
+    all_ok = True
+    for username in users:
+        if stop_event.is_set():
+            break
+        if not drain_user(username):
+            all_ok = False
+
+    if not all_ok:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
