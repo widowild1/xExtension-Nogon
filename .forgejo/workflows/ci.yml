@@ -1,0 +1,57 @@
+name: CI Nogon
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  security-and-tests:
+    name: 🛡️ Sécurité, lint et tests
+    runs-on: docker
+    steps:
+      - name: Récupération du dépôt
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Installation des dépendances de validation
+        run: |
+          apt-get update -qq && apt-get install -y -qq php-cli jq python3
+
+      - name: Détection des domaines privés et e-mails internes
+        run: |
+          FORBIDDEN_REGEX="(mojo\.ovh|@noreply\.localhost)"
+          if grep -rnEI "$FORBIDDEN_REGEX" --exclude-dir=.git --exclude-dir=.forgejo .; then
+            echo "❌ ÉCHEC : données privées ou domaines internes détectés !"
+            exit 1
+          fi
+          echo "✅ Aucun domaine privé ni identifiant interne détecté."
+
+      - name: Détection des tokens en dur
+        run: |
+          if grep -rnEI "api_token\s*=\s*['\"][a-zA-Z0-9_-]{20,}['\"]" --exclude-dir=.git .; then
+            echo "❌ ÉCHEC : un token d'authentification semble être écrit en dur !"
+            exit 1
+          fi
+          echo "✅ Aucun token en clair détecté."
+
+      - name: Contrôle de l'identité de l'auteur
+        run: |
+          AUTHOR=$(grep -o '"author": "[^"]*"' metadata.json | cut -d'"' -f4)
+          if [ "$AUTHOR" != "widowild" ]; then
+            echo "❌ ÉCHEC : l'auteur dans metadata.json doit être 'widowild'."
+            exit 1
+          fi
+          echo "✅ Métadonnées auteur conformes."
+
+      - name: Validation de la syntaxe PHP
+        run: |
+          find . -type f \( -name "*.php" -o -name "*.phtml" \) -not -path "*/.*" -exec php -l {} +
+
+      - name: Tests Python et validation des scripts shell
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+          bash -n bin/nogon-healthcheck.sh bin/nogon-eta test_benchmark.sh
+          python3 -m py_compile bin/drain_nogon_queue.py bin/nogon-dead-letter bin/nogon-status tests/*.py

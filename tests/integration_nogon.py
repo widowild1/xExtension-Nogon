@@ -77,7 +77,14 @@ def main():
         print("Réponse de lot non JSON ; le contrat n’est pas validé.", file=sys.stderr)
         return 1
 
-    results = data.get("results") if isinstance(data, dict) else data
+    results = None
+    if isinstance(data, dict):
+        for key in ("results", "ops", "items"):
+            if isinstance(data.get(key), list):
+                results = data[key]
+                break
+    elif isinstance(data, list):
+        results = data
     if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
         print("Réponse de lot ambiguë ; le contrat n’est pas validé.", file=sys.stderr)
         return 1

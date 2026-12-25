@@ -8,6 +8,7 @@ import time
 import glob
 import fcntl
 import hashlib
+import ipaddress
 import signal
 import ssl
 import subprocess
@@ -260,12 +261,58 @@ def rotate_incoming_to_processing(base_queue_file, write_lock_file, in_file, pro
 
 
 
+def recover_interrupted_queue(proc_file, retry_tmp_file):
+    """Récupère un retry orphelin sans jamais écraser un processing existant."""
+    if not os.path.exists(retry_tmp_file):
+        return
+    if os.path.exists(proc_file):
+        raise RuntimeError(
+            ".processing et .processing.tmp existent tous les deux ; "
+            "les fichiers sont conservés pour récupération manuelle."
+        )
+    os.replace(retry_tmp_file, proc_file)
+
+
 def is_valid_http_url(url):
     try:
-        u = urllib.parse.urlsplit(str(url).strip())
-    except Exception:
+        raw = str(url).strip()
+        if not raw or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+            return False
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        host = parsed.hostname
+        if not host or "%" in host or any(char.isspace() for char in host):
+            return False
+        host = host.rstrip(".")
+        if not host:
+            return False
+        try:
+            _ = parsed.port
+        except ValueError:
+            return False
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            return True
+        if re.fullmatch(r"[0-9.]+", host):
+            return False
+        ascii_host = host.encode("idna").decode("ascii")
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", ascii_host):
+            return False
+        labels = ascii_host.split(".")
+        if len(labels) < 2:
+            return False
+        return all(
+            label and len(label) <= 63 and not label.startswith("-") and not label.endswith("-")
+            for label in labels
+        )
+    except (ValueError, UnicodeError):
         return False
-    return u.scheme in ("http", "https") and bool(u.netloc) and "." in u.netloc
 
 def post_json(url, api_token, body_obj, timeout=60, verify_ssl=True, origin=None):
     parsed_u = urllib.parse.urlsplit(url)
@@ -285,20 +332,51 @@ def post_json(url, api_token, body_obj, timeout=60, verify_ssl=True, origin=None
         return resp.getcode(), raw
 
 
+def sanitize_error_message(value):
+    """Produit un message court sans URL susceptible de contenir un secret."""
+    if not isinstance(value, str):
+        value = str(value or "")
+    value = re.sub(r"https?://\S+", "[URL expurgée]", value, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", value).strip()[:300]
+
+
+def error_message(raw):
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return sanitize_error_message(data.get("error") or data.get("message") or data.get("detail") or "")
+
+
+def http_error_message(exc):
+    try:
+        raw = exc.read()
+    except Exception:
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    return error_message(raw)
+
+
 def send_single_to_nogon(add_url, api_token, payload, verify_ssl=True, origin=None):
     try:
-        code, _ = post_json(add_url, api_token, payload, timeout=30, verify_ssl=verify_ssl, origin=origin)
-        return ("sent", code) if 200 <= code < 300 else ("retry", code)
+        code, raw = post_json(add_url, api_token, payload, timeout=30, verify_ssl=verify_ssl, origin=origin)
+        if 200 <= code < 300:
+            return ("sent", code, "")
+        return ("retry", code, error_message(raw))
     except urllib.error.HTTPError as e:
+        detail = http_error_message(e)
         if e.code == 409:
-            return ("conflict", 409)
+            return ("conflict", 409, detail)
         if e.code in AUTH_HTTP_ERRORS:
-            return ("auth", e.code)
+            return ("auth", e.code, detail)
         if e.code in PERMANENT_HTTP_ERRORS:
-            return ("dead", e.code)
-        return ("retry", e.code)
+            return ("dead", e.code, detail)
+        return ("retry", e.code, detail)
     except Exception:
-        return ("retry", 0)
+        return ("retry", 0, "")
 
 
 def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True, origin=None):
@@ -319,7 +397,8 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
                 parsed = json.loads(raw)
             except (json.JSONDecodeError, TypeError):
                 # Un 2xx sans résultats exploitables ne prouve pas l'indexation.
-                return [("retry", code, p) for p in payloads]
+                detail = error_message(raw)
+                return [("retry", code, p, detail) for p in payloads]
 
             results_list = None
             if isinstance(parsed, dict):
@@ -331,12 +410,13 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
                 results_list = parsed
 
             if not isinstance(results_list, list) or len(results_list) != len(payloads):
-                return [("retry", code, p) for p in payloads]
+                detail = error_message(raw)
+                return [("retry", code, p, detail) for p in payloads]
 
             outcomes = []
             for item_res, p in zip(results_list, payloads):
                 if not isinstance(item_res, dict):
-                    outcomes.append(("retry", code, p))
+                    outcomes.append(("retry", code, p, ""))
                     continue
 
                 raw_status = item_res.get("status") or item_res.get("code")
@@ -345,32 +425,39 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
                 try:
                     item_code = int(raw_status)
                 except (TypeError, ValueError):
-                    outcomes.append(("retry", code, p))
+                    outcomes.append(("retry", code, p, ""))
                     continue
 
                 err_msg = str(item_res.get("error") or "").lower()
+                detail = sanitize_error_message(item_res.get("error") or item_res.get("message") or "")
                 if 200 <= item_code < 300 and not err_msg:
-                    outcomes.append(("sent", item_code, p))
+                    outcomes.append(("sent", item_code, p, ""))
                 elif item_code == 409 or "exist" in err_msg or "duplicate" in err_msg or "conflict" in err_msg:
-                    outcomes.append(("conflict", 409, p))
+                    outcomes.append(("conflict", 409, p, detail))
                 elif item_code in AUTH_HTTP_ERRORS:
-                    outcomes.append(("auth", item_code, p))
+                    outcomes.append(("auth", item_code, p, detail))
                 elif item_code in PERMANENT_HTTP_ERRORS:
-                    outcomes.append(("dead", item_code, p))
+                    outcomes.append(("dead", item_code, p, detail))
                 else:
-                    outcomes.append(("retry", item_code, p))
+                    outcomes.append(("retry", item_code, p, detail))
             return outcomes
 
-        return [("retry", code, p) for p in payloads]
+        detail = error_message(raw)
+        return [("retry", code, p, detail) for p in payloads]
 
     except urllib.error.HTTPError as e:
+        detail = http_error_message(e)
         if e.code in AUTH_HTTP_ERRORS:
-            return [("auth", e.code, p) for p in payloads]
+            return [("auth", e.code, p, detail) for p in payloads]
         if e.code in (400, 404, 405, 413, 422):
-            return [(out, c, p) for p in payloads for out, c in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl, origin=origin)]]
-        return [("retry", e.code, p) for p in payloads]
+            return [
+                (out, c, p, error)
+                for p in payloads
+                for out, c, error in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl, origin=origin)]
+            ]
+        return [("retry", e.code, p, detail) for p in payloads]
     except Exception:
-        return [("retry", 0, p) for p in payloads]
+        return [("retry", 0, p, "") for p in payloads]
 
 
 def iter_stream_batches(queue_files, max_items, max_bytes, skipped_items=None):
@@ -417,7 +504,7 @@ def iter_stream_batches(queue_files, max_items, max_bytes, skipped_items=None):
                 if not url or not is_valid_http_url(url):
                     skip("invalid_url", item, line)
                     continue
-                if url.lower().split("?")[0].endswith(MEDIA_EXTS):
+                if urllib.parse.urlsplit(str(url)).path.lower().endswith(MEDIA_EXTS):
                     skip("media_excluded", item, line)
                     continue
 
@@ -475,6 +562,20 @@ def drain_user(username, allow_env=False):
     consume_lock_fd = acquire_lock(consume_lock_file, max_wait=60)
 
     try:
+        try:
+            recover_interrupted_queue(proc_file, retry_tmp_file)
+        except (OSError, RuntimeError) as exc:
+            message = f"File interrompue à récupérer pour {username} : {exc}"
+            print(f"[-] {message}")
+            write_status({
+                "running": False,
+                "processed": 0,
+                "total": 0,
+                "pct": 0.0,
+                "message": message,
+            }, status_file)
+            return False
+
         legacy_base_file = os.path.join(DATA_DIR, f"nogon-queue-{legacy_sanitize_username(username)}.jsonl")
         migrate_legacy_queue(base_queue_file, legacy_base_file, write_lock_file)
         rotate_incoming_to_processing(base_queue_file, write_lock_file, in_file, proc_file)
@@ -534,12 +635,16 @@ def drain_user(username, allow_env=False):
             if USE_BATCH and len(batch) > 1:
                 results = send_batch_to_nogon(batch_url, add_url, api_token, batch, verify_ssl=verify_ssl, origin=api_origin)
             else:
-                results = [(out, c, p) for p in batch for out, c in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl, origin=api_origin)]]
+                results = [
+                    (out, c, p, error)
+                    for p in batch
+                    for out, c, error in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl, origin=api_origin)]
+                ]
 
             should_backoff = False
 
             with stats_lock:
-                for outcome, code, payload in results:
+                for outcome, code, payload, error in results:
                     stats["processed"] += 1
                     if outcome == "sent":
                         stats["sent"] += 1
@@ -558,6 +663,7 @@ def drain_user(username, allow_env=False):
                             "failed_at": int(time.time()),
                             "reason": f"http_{code}",
                             "http_code": code,
+                            "error": error,
                             "payload": payload,
                         }, ensure_ascii=False) + "\n")
                         dead_fh.flush()

@@ -26,6 +26,8 @@ Unit=nogon-drain.service
 
 Vérifier les permissions de `/usr/local/bin/drain_nogon_queue.py`, des scripts `bin/` et des fichiers de données. Ne pas supprimer les fichiers `.lock` pendant un traitement.
 
+Au démarrage, un fichier `.processing.tmp` orphelin est restauré si `.processing` est absent. Si les deux fichiers existent, le worker s'arrête sans les écraser : conserver ces fichiers et effectuer une récupération manuelle après sauvegarde.
+
 ## Supervision
 
 ```bash
@@ -53,8 +55,12 @@ python3 tests/integration_nogon.py --execute
 
 Il ne doit jamais être exécuté contre une instance de production sans autorisation.
 
-## Limites de sécurité
+## Proxy de sortie SSRF
 
-La validation DNS et l’URL finale réduisent les risques SSRF, mais ne peuvent pas garantir l’adresse effectivement contactée après un DNS rebinding. Pour une exposition à des flux non fiables, placer FlareSolverr derrière un proxy de sortie avec allowlist et blocage des réseaux privés, ou désactiver FlareSolverr.
+Le fichier `deploy/freshrss/nogon-egress-proxy.env` fournit un exemple de configuration `HTTP_PROXY`, `HTTPS_PROXY` et `NO_PROXY`. Il ne déploie pas le proxy : celui-ci doit être installé et configuré séparément avec une allowlist et un blocage des réseaux privés/réservés.
+
+Appliquer ces variables à l’environnement du service qui effectue les requêtes sortantes (FlareSolverr/Nogon), pas seulement au worker de file. Conserver `127.0.0.1`, `localhost` et `::1` dans `NO_PROXY` pour les services locaux, et ne jamais utiliser `NO_PROXY=*`.
+
+La validation DNS et l’URL finale réduisent les risques SSRF, mais ne remplacent pas ce contrôle réseau. Après configuration, vérifier depuis le service que les destinations autorisées passent par le proxy et que les réseaux privés sont refusés.
 
 Les tokens et les URLs sensibles ne doivent pas être journalisés. Les fichiers de configuration, files et dead-letters doivent rester lisibles uniquement par le compte de service FreshRSS.
