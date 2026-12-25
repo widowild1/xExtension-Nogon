@@ -7,6 +7,7 @@ CONFIG_FILE="${FRESHRSS_DIR}/data/users/${FRESHRSS_USER}/config.php"
 QUEUE_FILE="${FRESHRSS_DIR}/data/nogon-queue-${FRESHRSS_USER}.jsonl"
 DEAD_FILE="${FRESHRSS_DIR}/data/nogon-dead-${FRESHRSS_USER}.jsonl"
 NOGON_BASE_URL="${NOGON_BASE_URL:-http://192.168.1.12:4433}"
+NOGON_ORIGIN="${NOGON_ORIGIN:-${NOGON_BASE_URL}}"
 
 GREEN="\033[0;32m"
 YELLOW="\033[1;33m"
@@ -72,7 +73,7 @@ else
 fi
 
 echo -e "\n${CYAN}2. Serveur Nogon & Validation CSRF (${NOGON_BASE_URL})${NC}"
-HTTP_HEALTH=$(curl -s -o /dev/null -w "%{http_code}" -H "Origin: https://nogon.mojo.ovh" --connect-timeout 3 "${NOGON_BASE_URL}/" || echo "000")
+HTTP_HEALTH=$(curl -s -o /dev/null -w "%{http_code}" -H "Origin: ${NOGON_ORIGIN}" --connect-timeout 3 "${NOGON_BASE_URL}/" || echo "000")
 if [[ "$HTTP_HEALTH" == "200" || "$HTTP_HEALTH" == "302" ]]; then
     ok "Serveur Nogon joignable (HTTP ${HTTP_HEALTH})"
 else
@@ -81,13 +82,13 @@ fi
 
 CSRF_PROBE=$(curl -s -i -X POST "${NOGON_BASE_URL}/api/batch" \
     -H "Content-Type: application/json" \
-    -H "Origin: https://nogon.mojo.ovh" \
+    -H "Origin: ${NOGON_ORIGIN}" \
     -H "Authorization: Bearer ${NOGON_TOKEN}" \
     -d '{"ops":[]}' --connect-timeout 5)
 
 PROBE_CODE=$(echo "$CSRF_PROBE" | awk 'NR==1 {print $2}')
 if [[ "$PROBE_CODE" == "200" || "$PROBE_CODE" == "201" || "$PROBE_CODE" == "204" || "$PROBE_CODE" == "400" ]]; then
-    ok "Authentification Bearer + CSRF (Origin: https://nogon.mojo.ovh) validés sur /api/batch (HTTP ${PROBE_CODE})"
+    ok "Authentification Bearer + CSRF (Origin: ${NOGON_ORIGIN}) validés sur /api/batch (HTTP ${PROBE_CODE})"
 elif [[ "$PROBE_CODE" == "403" ]]; then
     BODY_ERR=$(echo "$CSRF_PROBE" | tail -n 1)
     err "Rejet HTTP 403 sur /api/batch : ${BODY_ERR:-Jeton invalide ou CSRF refusé}"
