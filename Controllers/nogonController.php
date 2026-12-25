@@ -74,7 +74,9 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
         if ($user === '') {
             $user = Minz_Session::paramString('currentUser');
         }
-        return NogonExtension::sanitizeUsername($user);
+        // Le worker a besoin du nom FreshRSS réel pour lire la configuration ;
+        // l'assainissement des fichiers est fait côté Python.
+        return $user !== '' ? $user : '_';
     }
 
     /**
@@ -114,7 +116,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
     }
 
     private function drainProcessPattern(string $user): string {
-        return 'drain_nogon_queue\\.py.*--user ' . preg_quote($user, '/');
+        return 'drain_nogon_queue\\.py.*--user ' . preg_quote($user, '/') . '([[:space:]]|$)';
     }
 
     private function isDrainRunning(string $user): bool {
@@ -124,6 +126,9 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
     }
 
     private function backToConfiguration(string $message, bool $ok): void {
+        // Les réponses distantes peuvent contenir du HTML ; les notifications
+        // FreshRSS sont affichées sans échappement, on les traite comme du texte.
+        $message = htmlspecialchars($message, ENT_QUOTES, 'UTF-8');
         $url = ['c' => 'extension', 'a' => 'configure', 'params' => ['e' => urlencode('Nogon')]];
         if ($ok) {
             Minz_Request::good($message, $url);
@@ -266,7 +271,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
         exec('/usr/bin/pkill -f ' . $pattern);
 
         $ext = $this->nogonExtension();
-        $statusFile = $ext !== null ? $ext->drainStatusPath() : (DATA_PATH . '/nogon-drain-status-' . $user . '.json');
+        $statusFile = $ext !== null ? $ext->drainStatusPath() : (DATA_PATH . '/nogon-drain-status-' . NogonExtension::sanitizeUsername($user) . '.json');
         if (is_file($statusFile)) {
             $data = json_decode((string)file_get_contents($statusFile), true);
             if (is_array($data)) {
@@ -292,7 +297,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
         $running = $this->isDrainRunning($user);
         $scriptCheck = $this->checkDrainScript();
         $ext = $this->nogonExtension();
-        $statusFile = $ext !== null ? $ext->drainStatusPath() : (DATA_PATH . '/nogon-drain-status-' . $user . '.json');
+        $statusFile = $ext !== null ? $ext->drainStatusPath() : (DATA_PATH . '/nogon-drain-status-' . NogonExtension::sanitizeUsername($user) . '.json');
         $data = [
             'running' => $running,
             'script_ok' => $scriptCheck['ok'],

@@ -8,7 +8,6 @@ import time
 import glob
 import fcntl
 import hashlib
-import shutil
 import signal
 import ssl
 import subprocess
@@ -24,10 +23,10 @@ BATCH_SIZE = min(100, max(1, int(os.getenv("NOGON_BATCH_SIZE", "25"))))
 MAX_BATCH_BYTES = 20 * 1024 * 1024  # 20 MiB par lot (limite serveur par défaut : 40 MiB)
 REQUEST_DELAY = max(0.0, float(os.getenv("NOGON_DELAY", "0.5")))
 USE_BATCH = os.getenv("NOGON_USE_BATCH", "1").strip().lower() not in ("0", "false", "no")
-NOGON_ORIGIN = os.getenv("NOGON_ORIGIN", "").strip()
 BACKOFF_THRESHOLD = 3
 BACKOFF_SECONDS = 15
 PERMANENT_HTTP_ERRORS = {400, 404, 410, 422}
+AUTH_HTTP_ERRORS = {401, 403}
 MEDIA_EXTS = (".mp4", ".wmv", ".mkv", ".avi", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".gif", ".zip", ".rar")
 
 stop_event = Event()
@@ -55,18 +54,40 @@ def write_status(data, status_file=None):
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, target)
         try:
-            os.chmod(target, 0o666)
+            os.chmod(target, 0o660)
         except OSError:
             pass
     except Exception:
         pass
 
 
+def legacy_sanitize_username(username):
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]", "_", username or "_")
+    return sanitized or "_"
+
+
+def sanitize_username(username):
+    """Nom de fichier collision-free, identique à NogonExtension::sanitizeUsername."""
+    original = username or "_"
+    sanitized = legacy_sanitize_username(original)
+    if sanitized != original:
+        sanitized += "~" + hashlib.sha256(original.encode("utf-8")).hexdigest()[:12]
+    return sanitized
+
+
 def discover_users(cli_user=None):
-    """Retourne la liste des utilisateurs à traiter (--user / NOGON_USER prioritaire, sinon découverte)."""
+    """Retourne les noms FreshRSS réels à traiter, sans confondre les files."""
     target_user = (cli_user or os.getenv("NOGON_USER", "")).strip()
     if target_user:
         return [target_user]
+
+    users_by_file = {}
+    for user_dir in glob.glob(os.path.join(DATA_DIR, "users", "*")):
+        if not os.path.isdir(user_dir):
+            continue
+        raw_user = os.path.basename(user_dir)
+        for file_user in {sanitize_username(raw_user), legacy_sanitize_username(raw_user)}:
+            users_by_file.setdefault(file_user, set()).add(raw_user)
 
     users = set()
     for path in glob.glob(os.path.join(DATA_DIR, "nogon-queue-*.jsonl*")):
@@ -74,24 +95,36 @@ def discover_users(cli_user=None):
             continue
         basename = os.path.basename(path)
         m = re.match(r"^nogon-queue-(.+?)\.jsonl(?:\.(?:in|processing))?$", basename)
-        if m:
-            users.add(m.group(1))
+        if not m:
+            continue
+        file_user = m.group(1)
+        raw_users = users_by_file.get(file_user)
+        if raw_users and len(raw_users) == 1:
+            users.update(raw_users)
+        elif raw_users:
+            # Une ancienne file peut avoir été partagée par deux assainissements.
+            # Ne pas deviner son propriétaire : la migration explicite reste possible.
+            print(f"[!] File ambiguë ignorée pour éviter un mélange de comptes : {basename}")
+        else:
+            # Compatibilité avec une file orpheline ou un compte sans répertoire.
+            users.add(file_user)
     return sorted(users)
 
 
 def count_lines_streaming(files):
-    """Compte le nombre total de lignes non vides sans charger le fichier en RAM."""
+    """Compte les lignes sans charger le fichier en RAM.
+
+    Les erreurs de lecture sont volontairement propagées : une file illisible
+    ne doit jamais être confondue avec une file vide puis supprimée.
+    """
     total = 0
     for qf in files:
         if not os.path.isfile(qf):
             continue
-        try:
-            with open(qf, "rb") as f:
-                for line in f:
-                    if line.strip():
-                        total += 1
-        except OSError:
-            pass
+        with open(qf, "rb") as f:
+            for line in f:
+                if line.strip():
+                    total += 1
     return total
 
 
@@ -110,10 +143,13 @@ def detect_username(queue_files):
     return username
 
 
-def resolve_nogon_credentials(username):
-    env_url = os.getenv("NOGON_URL", "").strip()
-    env_token = os.getenv("NOGON_TOKEN", "").strip()
-    env_verify_ssl = os.getenv("NOGON_VERIFY_SSL", "").strip().lower()
+def resolve_nogon_credentials(username, allow_env=False):
+    # Les identifiants globaux ne sont utilisables que pour un seul utilisateur
+    # explicitement ciblé ; ils ne doivent jamais être appliqués à tout un parc.
+    env_url = os.getenv("NOGON_URL", "").strip() if allow_env else ""
+    env_token = os.getenv("NOGON_TOKEN", "").strip() if allow_env else ""
+    env_verify_ssl = os.getenv("NOGON_VERIFY_SSL", "").strip().lower() if allow_env else ""
+    env_origin = os.getenv("NOGON_ORIGIN", "").strip() if allow_env else ""
     verify_override = None
     if env_verify_ssl in ("0", "false", "no"):
         verify_override = False
@@ -121,16 +157,17 @@ def resolve_nogon_credentials(username):
         verify_override = True
 
     if env_url and env_token:
-        return env_url, env_token, (True if verify_override is None else verify_override)
+        return env_url, env_token, (True if verify_override is None else verify_override), env_origin
 
     php_code = """
     $user = $argv[1] ?? '_';
     $dataDir = $argv[2] ?? '/opt/freshrss/data';
-    $paths = [
-        $dataDir . '/users/' . $user . '/config.php',
-        $dataDir . '/config.php'
-    ];
-    $res = ['api_url' => '', 'endpoint_path' => '/api/add', 'api_token' => '', 'verify_ssl' => true];
+    $paths = [$dataDir . '/users/' . $user . '/config.php'];
+    // Seule la configuration legacy du compte interne peut utiliser le fichier global.
+    if ($user === '_') {
+        $paths[] = $dataDir . '/config.php';
+    }
+    $res = ['api_url' => '', 'endpoint_path' => '/api/add', 'api_token' => '', 'api_origin' => '', 'verify_ssl' => true];
     foreach ($paths as $p) {
         if (file_exists($p)) {
             $c = @include $p;
@@ -139,6 +176,7 @@ def resolve_nogon_credentials(username):
                 if (!empty($ext['api_url'])) $res['api_url'] = $ext['api_url'];
                 if (!empty($ext['endpoint_path'])) $res['endpoint_path'] = $ext['endpoint_path'];
                 if (!empty($ext['api_token'])) $res['api_token'] = $ext['api_token'];
+                if (!empty($ext['api_origin'])) $res['api_origin'] = $ext['api_origin'];
                 if (array_key_exists('verify_ssl', $ext)) $res['verify_ssl'] = (bool)$ext['verify_ssl'];
             }
         }
@@ -159,10 +197,11 @@ def resolve_nogon_credentials(username):
         else:
             resolved_url = ""
         resolved_token = env_token or data.get("api_token", "")
+        resolved_origin = env_origin or data.get("api_origin", "")
         verify_ssl = bool(data.get("verify_ssl", True)) if verify_override is None else verify_override
-        return resolved_url, resolved_token, verify_ssl
+        return resolved_url, resolved_token, verify_ssl, resolved_origin
     except Exception:
-        return env_url, env_token, (True if verify_override is None else verify_override)
+        return env_url, env_token, (True if verify_override is None else verify_override), env_origin
 
 
 def build_batch_url(add_url):
@@ -190,26 +229,34 @@ def acquire_lock(lock_path, max_wait=60):
 
 
 def rotate_incoming_to_processing(base_queue_file, write_lock_file, in_file, proc_file):
-    """
-    Renomme atomiquement la file active (.jsonl -> .in) sous verrou d'écriture court,
-    puis l'ajoute à .processing. FreshRSS peut ainsi continuer à écrire dans .jsonl sans blocage.
-    """
-    if os.path.isfile(base_queue_file) and not os.path.isfile(in_file):
-        wlock_fd = acquire_lock(write_lock_file, max_wait=15)
-        try:
-            if os.path.isfile(base_queue_file):
-                os.replace(base_queue_file, in_file)
-        finally:
-            fcntl.flock(wlock_fd, fcntl.LOCK_UN)
-            wlock_fd.close()
+    """Déplace atomiquement une file vers .processing, sans copie ni suppression.
 
-    if os.path.isfile(in_file):
-        with open(in_file, "rb") as src, open(proc_file, "ab") as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
-        try:
-            os.unlink(in_file)
-        except OSError:
-            pass
+    Si .processing existe déjà, les fichiers .in et .jsonl sont conservés pour
+    les passages suivants. Cela évite les doublons et les lignes mélangées après
+    une interruption. Les producteurs continuent d'écrire dans .jsonl sous le
+    verrou d'écriture pendant le renommage.
+    """
+    if os.path.exists(proc_file):
+        return
+
+    if os.path.exists(in_file):
+        os.replace(in_file, proc_file)
+        return
+
+    if not os.path.exists(base_queue_file):
+        return
+
+    wlock_fd = acquire_lock(write_lock_file, max_wait=15)
+    try:
+        if (
+            not os.path.exists(proc_file)
+            and not os.path.exists(in_file)
+            and os.path.exists(base_queue_file)
+        ):
+            os.replace(base_queue_file, proc_file)
+    finally:
+        fcntl.flock(wlock_fd, fcntl.LOCK_UN)
+        wlock_fd.close()
 
 
 
@@ -220,14 +267,9 @@ def is_valid_http_url(url):
         return False
     return u.scheme in ("http", "https") and bool(u.netloc) and "." in u.netloc
 
-def url_digest(url):
-    """Empreinte compacte (8 octets) pour dédoublonner en RAM sans garder les URLs."""
-    return hashlib.blake2b(url.encode("utf-8", errors="ignore"), digest_size=8).digest()
-
-
-def post_json(url, api_token, body_obj, timeout=60, verify_ssl=True):
+def post_json(url, api_token, body_obj, timeout=60, verify_ssl=True, origin=None):
     parsed_u = urllib.parse.urlsplit(url)
-    origin = NOGON_ORIGIN or (f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else "")
+    origin = origin or (f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else "")
     headers = {
         "Content-Type": "application/json; charset=UTF-8",
         "Accept": "application/json",
@@ -243,13 +285,15 @@ def post_json(url, api_token, body_obj, timeout=60, verify_ssl=True):
         return resp.getcode(), raw
 
 
-def send_single_to_nogon(add_url, api_token, payload, verify_ssl=True):
+def send_single_to_nogon(add_url, api_token, payload, verify_ssl=True, origin=None):
     try:
-        code, _ = post_json(add_url, api_token, payload, timeout=30, verify_ssl=verify_ssl)
+        code, _ = post_json(add_url, api_token, payload, timeout=30, verify_ssl=verify_ssl, origin=origin)
         return ("sent", code) if 200 <= code < 300 else ("retry", code)
     except urllib.error.HTTPError as e:
         if e.code == 409:
             return ("conflict", 409)
+        if e.code in AUTH_HTTP_ERRORS:
+            return ("auth", e.code)
         if e.code in PERMANENT_HTTP_ERRORS:
             return ("dead", e.code)
         return ("retry", e.code)
@@ -257,7 +301,7 @@ def send_single_to_nogon(add_url, api_token, payload, verify_ssl=True):
         return ("retry", 0)
 
 
-def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True):
+def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True, origin=None):
     """
     Envoie un lot via POST /api/batch ({"ops": [{"op": "add", ...}, ...]}).
     En cas de repli (endpoint absent ou erreur globale sur le lot), bascule sur /api/add.
@@ -269,12 +313,13 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
         ops.append(op)
 
     try:
-        code, raw = post_json(batch_url, api_token, {"ops": ops}, timeout=90, verify_ssl=verify_ssl)
+        code, raw = post_json(batch_url, api_token, {"ops": ops}, timeout=90, verify_ssl=verify_ssl, origin=origin)
         if 200 <= code < 300:
             try:
-                parsed = json.loads(raw) if raw.strip() else {}
-            except json.JSONDecodeError:
-                parsed = {}
+                parsed = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                # Un 2xx sans résultats exploitables ne prouve pas l'indexation.
+                return [("retry", code, p) for p in payloads]
 
             results_list = None
             if isinstance(parsed, dict):
@@ -285,50 +330,67 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
             elif isinstance(parsed, list):
                 results_list = parsed
 
-            if results_list is not None and len(results_list) == len(payloads):
-                outcomes = []
-                for item_res, p in zip(results_list, payloads):
-                    if not isinstance(item_res, dict):
-                        outcomes.append(("sent", code, p))
-                        continue
-                    item_code = int(
-                        item_res.get("status")
-                        or item_res.get("code")
-                        or (200 if item_res.get("ok", True) else 500)
-                    )
-                    err_msg = str(item_res.get("error") or "").lower()
-                    if 200 <= item_code < 300 and not err_msg:
-                        outcomes.append(("sent", item_code, p))
-                    elif item_code == 409 or "exist" in err_msg or "duplicate" in err_msg or "conflict" in err_msg:
-                        outcomes.append(("conflict", 409, p))
-                    elif item_code in PERMANENT_HTTP_ERRORS:
-                        outcomes.append(("dead", item_code, p))
-                    else:
-                        outcomes.append(("retry", item_code, p))
-                return outcomes
+            if not isinstance(results_list, list) or len(results_list) != len(payloads):
+                return [("retry", code, p) for p in payloads]
 
-            return [("sent", code, p) for p in payloads]
+            outcomes = []
+            for item_res, p in zip(results_list, payloads):
+                if not isinstance(item_res, dict):
+                    outcomes.append(("retry", code, p))
+                    continue
+
+                raw_status = item_res.get("status") or item_res.get("code")
+                if raw_status is None:
+                    raw_status = 200 if item_res.get("ok") is True else 500
+                try:
+                    item_code = int(raw_status)
+                except (TypeError, ValueError):
+                    outcomes.append(("retry", code, p))
+                    continue
+
+                err_msg = str(item_res.get("error") or "").lower()
+                if 200 <= item_code < 300 and not err_msg:
+                    outcomes.append(("sent", item_code, p))
+                elif item_code == 409 or "exist" in err_msg or "duplicate" in err_msg or "conflict" in err_msg:
+                    outcomes.append(("conflict", 409, p))
+                elif item_code in AUTH_HTTP_ERRORS:
+                    outcomes.append(("auth", item_code, p))
+                elif item_code in PERMANENT_HTTP_ERRORS:
+                    outcomes.append(("dead", item_code, p))
+                else:
+                    outcomes.append(("retry", item_code, p))
+            return outcomes
 
         return [("retry", code, p) for p in payloads]
 
     except urllib.error.HTTPError as e:
+        if e.code in AUTH_HTTP_ERRORS:
+            return [("auth", e.code, p) for p in payloads]
         if e.code in (400, 404, 405, 413, 422):
-            return [(out, c, p) for p in payloads for out, c in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl)]]
+            return [(out, c, p) for p in payloads for out, c in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl, origin=origin)]]
         return [("retry", e.code, p) for p in payloads]
     except Exception:
         return [("retry", 0, p) for p in payloads]
 
 
-def iter_stream_batches(queue_files, max_items, max_bytes):
+def iter_stream_batches(queue_files, max_items, max_bytes, skipped_items=None):
+    """Lit le JSONL sans charger les articles en mémoire.
+
+    Les éléments non envoyables sont signalés dans ``skipped_items`` afin d'être
+    archivés dans une dead-letter, jamais supprimés silencieusement. Les URLs
+    dupliquées sont envoyées séparément : Nogon pourra répondre 409, mais une
+    version plus récente d'un article ne sera pas perdue par dédoublonnage.
     """
-    Générateur streaming : lit les fichiers JSONL ligne par ligne,
-    filtre les médias, dédoublonne via un set d'empreintes blake2b (8 octets),
-    et émet des lots bornés en nombre d'éléments et en octets.
-    """
-    seen_hashes = set()
     cur_chunk = []
     cur_bytes = 32
-    skipped_dups = 0
+
+    def skip(reason, item, raw):
+        if skipped_items is not None:
+            skipped_items.append({
+                "reason": reason,
+                "payload": item.get("payload") if isinstance(item, dict) else None,
+                "raw": raw,
+            })
 
     for qf in queue_files:
         if not os.path.isfile(qf):
@@ -341,24 +403,23 @@ def iter_stream_batches(queue_files, max_items, max_bytes):
                 try:
                     item = json.loads(line)
                 except json.JSONDecodeError:
+                    skip("invalid_json", None, line)
                     continue
 
+                if not isinstance(item, dict):
+                    skip("invalid_payload", item, line)
+                    continue
                 payload = item.get("payload")
                 if not isinstance(payload, dict):
+                    skip("invalid_payload", item, line)
                     continue
                 url = payload.get("url")
                 if not url or not is_valid_http_url(url):
-                    skipped_dups += 1
+                    skip("invalid_url", item, line)
                     continue
                 if url.lower().split("?")[0].endswith(MEDIA_EXTS):
-                    skipped_dups += 1
+                    skip("media_excluded", item, line)
                     continue
-
-                digest = url_digest(url)
-                if digest in seen_hashes:
-                    skipped_dups += 1
-                    continue
-                seen_hashes.add(digest)
 
                 p_bytes = len(line.encode("utf-8", errors="ignore")) + 16
                 if cur_chunk and (len(cur_chunk) >= max_items or cur_bytes + p_bytes > max_bytes):
@@ -373,9 +434,26 @@ def iter_stream_batches(queue_files, max_items, max_bytes):
         yield cur_chunk
 
 
-def drain_user(username):
-    status_file = status_file_for(username)
-    add_url, api_token, verify_ssl = resolve_nogon_credentials(username)
+def migrate_legacy_queue(base_queue_file, legacy_base_file, write_lock_file):
+    """Migre les anciens noms de files par renommage, jamais par suppression."""
+    if base_queue_file == legacy_base_file:
+        return
+    lock_fd = acquire_lock(write_lock_file, max_wait=15)
+    try:
+        for suffix in ("", ".in", ".processing"):
+            source = legacy_base_file + suffix
+            target = base_queue_file + suffix
+            if os.path.exists(source) and not os.path.exists(target):
+                os.replace(source, target)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        lock_fd.close()
+
+
+def drain_user(username, allow_env=False):
+    file_username = sanitize_username(username)
+    status_file = status_file_for(file_username)
+    add_url, api_token, verify_ssl, api_origin = resolve_nogon_credentials(username, allow_env=allow_env)
     if not add_url or not api_token:
         err = f"Erreur critique ({username}) : URL ou Jeton Nogon introuvable dans la configuration FreshRSS."
         print(f"[-] {err}")
@@ -383,13 +461,13 @@ def drain_user(username):
         return False
 
     batch_url = build_batch_url(add_url)
-    base_queue_file = os.path.join(DATA_DIR, f"nogon-queue-{username}.jsonl")
+    base_queue_file = os.path.join(DATA_DIR, f"nogon-queue-{file_username}.jsonl")
     write_lock_file = base_queue_file + ".lock"
     consume_lock_file = base_queue_file + ".consume.lock"
     in_file = base_queue_file + ".in"
     proc_file = base_queue_file + ".processing"
     retry_tmp_file = proc_file + ".tmp"
-    dead_letter_file = os.path.join(DATA_DIR, f"nogon-dead-{username}.jsonl")
+    dead_letter_file = os.path.join(DATA_DIR, f"nogon-dead-{file_username}.jsonl")
 
     mode_str = f"batch={batch_url} (lot={BATCH_SIZE})" if USE_BATCH else f"unitaire={add_url}"
     print(f"[*] Utilisateur={username} | Mode streaming | Cible : {mode_str} | workers={WORKERS}, delay={REQUEST_DELAY}s, verify_ssl={verify_ssl}")
@@ -397,6 +475,8 @@ def drain_user(username):
     consume_lock_fd = acquire_lock(consume_lock_file, max_wait=60)
 
     try:
+        legacy_base_file = os.path.join(DATA_DIR, f"nogon-queue-{legacy_sanitize_username(username)}.jsonl")
+        migrate_legacy_queue(base_queue_file, legacy_base_file, write_lock_file)
         rotate_incoming_to_processing(base_queue_file, write_lock_file, in_file, proc_file)
 
         if not os.path.isfile(proc_file):
@@ -405,7 +485,16 @@ def drain_user(username):
             return True
 
         queue_files = [proc_file]
-        total = count_lines_streaming(queue_files)
+        try:
+            total = count_lines_streaming(queue_files)
+        except OSError as exc:
+            message = f"Lecture impossible de la file pour {username} : {exc}"
+            print(f"[-] {message}")
+            write_status({
+                "running": False, "processed": 0, "total": 0, "pct": 0.0,
+                "message": message,
+            }, status_file)
+            return False
         if total == 0:
             try:
                 os.unlink(proc_file)
@@ -421,7 +510,7 @@ def drain_user(username):
 
         start_time = time.time()
         stats = {
-            "sent": 0, "conflict": 0, "failed": 0, "dead": 0,
+            "sent": 0, "conflict": 0, "failed": 0, "dead": 0, "auth": 0,
             "processed": 0, "remaining": 0, "consecutive_errors": 0,
         }
         stats_lock = Lock()
@@ -443,9 +532,9 @@ def drain_user(username):
                 return
 
             if USE_BATCH and len(batch) > 1:
-                results = send_batch_to_nogon(batch_url, add_url, api_token, batch, verify_ssl=verify_ssl)
+                results = send_batch_to_nogon(batch_url, add_url, api_token, batch, verify_ssl=verify_ssl, origin=api_origin)
             else:
-                results = [(out, c, p) for p in batch for out, c in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl)]]
+                results = [(out, c, p) for p in batch for out, c in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl, origin=api_origin)]]
 
             should_backoff = False
 
@@ -458,6 +547,10 @@ def drain_user(username):
                     elif outcome == "conflict":
                         stats["conflict"] += 1
                         stats["consecutive_errors"] = 0
+                    elif outcome == "auth":
+                        stats["auth"] += 1
+                        write_retry([payload])
+                        stop_event.set()
                     elif outcome == "dead":
                         stats["dead"] += 1
                         stats["consecutive_errors"] = 0
@@ -500,7 +593,13 @@ def drain_user(username):
         # Backpressure : au maximum WORKERS lots en vol simultanément en mémoire
         max_in_flight = max(1, WORKERS * 2)
         in_flight = set()
-        batch_iter = iter_stream_batches(queue_files, BATCH_SIZE if USE_BATCH else 1, MAX_BATCH_BYTES)
+        skipped_items = []
+        batch_iter = iter_stream_batches(
+            queue_files,
+            BATCH_SIZE if USE_BATCH else 1,
+            MAX_BATCH_BYTES,
+            skipped_items,
+        )
 
         try:
             with ThreadPoolExecutor(max_workers=WORKERS) as executor:
@@ -521,6 +620,17 @@ def drain_user(username):
                     done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
                     for fut in done:
                         fut.result()
+
+            for skipped in skipped_items:
+                dead_fh.write(json.dumps({
+                    "failed_at": int(time.time()),
+                    "reason": skipped["reason"],
+                    "payload": skipped["payload"],
+                    "raw": skipped["raw"],
+                }, ensure_ascii=False) + "\n")
+                stats["processed"] += 1
+                stats["dead"] += 1
+            dead_fh.flush()
         finally:
             retry_fh.close()
             dead_fh.close()
@@ -535,12 +645,14 @@ def drain_user(username):
                 except OSError:
                     pass
 
-        if stop_event.is_set():
+        if stats["auth"]:
+            summary = f"Erreur d'authentification Nogon : {stats['remaining']} article(s) conservés en file."
+        elif stop_event.is_set():
             summary = f"Interrompu : {stats['sent']} indexés, {stats['remaining']} conservés en file."
         else:
             summary = (
                 f"Terminé : {stats['sent']} indexés, {stats['conflict']} déjà présents, "
-                f"{stats['failed']} à retenter, {stats['dead']} ignorés (404/410)."
+                f"{stats['failed']} à retenter, {stats['dead']} archivés en dead-letter."
             )
 
         pct_final = round(min(100.0, (stats["processed"] / total) * 100), 1) if total > 0 else 100.0
@@ -570,10 +682,13 @@ def main():
         return
 
     all_ok = True
+    # Les variables d'environnement ne sont acceptées que si un seul compte est
+    # concerné. Avec plusieurs files, chaque compte utilise sa configuration.
+    allow_env = len(users) == 1
     for username in users:
         if stop_event.is_set():
             break
-        if not drain_user(username):
+        if not drain_user(username, allow_env=allow_env):
             all_ok = False
 
     if not all_ok:

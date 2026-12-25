@@ -1,46 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SINCE="${1:-24 hours ago}"
+DATA_DIR="${FRESHRSS_DATA:-/opt/freshrss/data}"
 
-# Récupérer la première et la dernière ligne Reindexed de la session
-FIRST_LINE=$(journalctl -u hister --since "$SINCE" --no-pager | grep "Reindexed \[" | head -n 1 || true)
-LAST_LINE=$(journalctl -u hister --since "$SINCE" --no-pager | grep "Reindexed \[" | tail -n 1 || true)
+python3 - "$DATA_DIR" <<'PY'
+import glob
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
 
-if [ -z "$LAST_LINE" ]; then
-    echo "Aucune donnée de réindexation trouvée depuis : $SINCE"
-    exit 1
-fi
+data_dir = sys.argv[1]
+status_files = glob.glob(os.path.join(data_dir, "nogon-drain-status*.json"))
+if not status_files:
+    print("Aucune donnée de progression Nogon trouvée.")
+    sys.exit(1)
 
-# Extraire les horodatages ISO et les compteurs
-START_TS=$(echo "$FIRST_LINE" | grep -oP '\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}')
-END_TS=$(echo "$LAST_LINE" | grep -oP '\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}')
+status_file = max(status_files, key=os.path.getmtime)
+try:
+    with open(status_file, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, json.JSONDecodeError) as exc:
+    print(f"Statut Nogon illisible ({status_file}) : {exc}")
+    sys.exit(1)
 
-START_COUNT=$(echo "$FIRST_LINE" | grep -oP 'Reindexed \[\K[0-9]+')
-CURRENT_COUNT=$(echo "$LAST_LINE" | grep -oP 'Reindexed \[\K[0-9]+')
-TOTAL_COUNT=$(echo "$LAST_LINE" | grep -oP 'Reindexed \[[0-9]+/\K[0-9]+')
+processed = max(0, int(data.get("processed", 0)))
+total = max(0, int(data.get("total", 0)))
+rate = max(0.0, float(data.get("rate", 0.0)))
+eta_min = max(0.0, float(data.get("eta_min", 0.0)))
+pct = min(100.0, max(0.0, float(data.get("pct", 0.0))))
 
-# Convertir en secondes Epoch
-START_SEC=$(date -d "$START_TS" +%s)
-END_SEC=$(date -d "$END_TS" +%s)
-ELAPSED_SEC=$((END_SEC - START_SEC))
-PROCESSED=$((CURRENT_COUNT - START_COUNT))
-
-if [ "$ELAPSED_SEC" -le 0 ] || [ "$PROCESSED" -le 0 ]; then
-    echo "En attente d'un deuxième palier pour calculer la cadence..."
-    exit 0
-fi
-
-# Calculs de cadence et d'ETA
-RATE_PER_MIN=$(awk "BEGIN {printf \"%.1f\", ($PROCESSED / $ELAPSED_SEC) * 60}")
-REMAINING=$((TOTAL_COUNT - CURRENT_COUNT))
-[ "$REMAINING" -lt 0 ] && REMAINING=0
-
-REM_SEC=$(awk "BEGIN {printf \"%.0f\", ($REMAINING / $PROCESSED) * $ELAPSED_SEC}")
-FINISH_DATE=$(date -d "@$((END_SEC + REM_SEC))" "+%A %d/%m à %H:%M")
-PCT=$(awk "BEGIN {printf \"%.2f\", ($CURRENT_COUNT / $TOTAL_COUNT) * 100}")
-
-echo "Progression  : $CURRENT_COUNT / $TOTAL_COUNT ($PCT%)"
-echo "Cadence moy. : $RATE_PER_MIN articles/min"
-echo "Temps restant: $((REM_SEC / 3600))h $(((REM_SEC % 3600) / 60))m"
-echo "Fin estimée  : $FINISH_DATE"
+print(f"Progression  : {processed} / {total} ({pct:.1f}%)")
+print(f"Cadence      : {rate:.1f} article(s)/s")
+print(f"Temps restant: ~{eta_min:.1f} min")
+if total > processed and rate > 0:
+    finish = datetime.now(timezone.utc) + timedelta(seconds=(total - processed) / rate)
+    print("Fin estimée  : " + finish.strftime("%Y-%m-%d %H:%M UTC"))
+PY

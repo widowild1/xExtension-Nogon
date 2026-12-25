@@ -1,18 +1,31 @@
 #!/usr/bin/env python3
 import argparse
 import glob
+import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 
 DEFAULT_DATA_DIR = os.getenv("FRESHRSS_DATA", "/opt/freshrss/data")
 
 
-def get_worker_pids():
+def sanitize_username(username):
+    original = username or "_"
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]", "_", original) or "_"
+    if sanitized != original:
+        sanitized += "~" + hashlib.sha256(original.encode("utf-8")).hexdigest()[:12]
+    return sanitized
+
+
+def get_worker_pids(user=None):
+    pattern = r"drain_nogon_queue\.py"
+    if user:
+        pattern += r".*--user " + re.escape(user) + r"(\s|$)"
     try:
         out = subprocess.check_output(
-            ["pgrep", "-f", r"drain_nogon_queue\.py"], text=True, stderr=subprocess.DEVNULL
+            ["pgrep", "-f", pattern], text=True, stderr=subprocess.DEVNULL
         ).strip()
         return out.splitlines() if out else []
     except subprocess.CalledProcessError:
@@ -36,9 +49,9 @@ def count_lines(data_dir, pattern):
 
 def latest_status_file(data_dir, user=None):
     if user:
-        candidate = os.path.join(data_dir, f"nogon-drain-status-{user}.json")
-        if os.path.isfile(candidate):
-            return candidate
+        # Ne jamais afficher le statut d'un autre compte lorsque le fichier
+        # demandé est absent.
+        return os.path.join(data_dir, f"nogon-drain-status-{sanitize_username(user)}.json")
     candidates = glob.glob(os.path.join(data_dir, "nogon-drain-status*.json"))
     if not candidates:
         return os.path.join(data_dir, "nogon-drain-status.json")
@@ -47,7 +60,7 @@ def latest_status_file(data_dir, user=None):
 
 def render(data_dir, user=None):
     status_file = latest_status_file(data_dir, user)
-    pids = get_worker_pids()
+    pids = get_worker_pids(user)
     running_proc = len(pids) > 0
 
     data = {}
@@ -69,8 +82,9 @@ def render(data_dir, user=None):
     eta = data.get("eta_min", 0.0)
     msg = data.get("message", "")
 
-    queue_pattern = f"nogon-queue-{user}.jsonl*" if user else "nogon-queue-*.jsonl*"
-    dead_pattern = f"nogon-dead-{user}.jsonl" if user else "nogon-dead-*.jsonl"
+    file_user = sanitize_username(user) if user else None
+    queue_pattern = f"nogon-queue-{file_user}.jsonl*" if file_user else "nogon-queue-*.jsonl*"
+    dead_pattern = f"nogon-dead-{file_user}.jsonl" if file_user else "nogon-dead-*.jsonl"
     queue_lines, queue_files = count_lines(data_dir, queue_pattern)
     dead_lines, _ = count_lines(data_dir, dead_pattern)
 

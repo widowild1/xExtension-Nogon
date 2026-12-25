@@ -33,7 +33,7 @@ cd "${BASE_DIR}" || exit 1
 log_section "1. Conformité du code et conventions Minz"
 
 # A. Syntaxe PHP
-php_files=$(find . -path "./.git" -prune -o -name "*.php" -type f -print)
+php_files=$(find . -path "./.git" -prune -o -type f \( -name "*.php" -o -name "*.phtml" \) -print)
 for file in ${php_files}; do
     lint_output=$(php -l "${file}" 2>&1)
     if [[ $? -eq 0 ]]; then
@@ -43,7 +43,14 @@ for file in ${php_files}; do
     fi
 done
 
-# B. Validation metadata.json
+# B. Tests fonctionnels du worker (sans service réseau)
+if python3 -m unittest discover -s tests -p 'test_*.py' >/dev/null 2>&1; then
+    log_pass "Tests fonctionnels du worker"
+else
+    log_fail "Erreurs dans les tests fonctionnels du worker"
+fi
+
+# D. Validation metadata.json
 if [[ -f "metadata.json" ]]; then
     if python3 -c "import json; json.load(open('metadata.json'))" 2>/dev/null; then
         ext_name=$(python3 -c "import json; print(json.load(open('metadata.json')).get('name', ''))")
@@ -59,7 +66,7 @@ else
     log_fail "metadata.json absent"
 fi
 
-# C. Vérification de la classe et du namespace global
+# E. Vérification de la classe et du namespace global
 if grep -q "class NogonExtension extends Minz_Extension" extension.php; then
     log_pass "Classe NogonExtension correctement déclarée"
 else
@@ -72,7 +79,7 @@ else
     log_pass "Aucun namespace restrictif dans extension.php (namespace global respecté)"
 fi
 
-# D. Permissions fichiers (644) et exécutables bin/ (755)
+# F. Permissions fichiers (644) et exécutables bin/ (755)
 exec_php=$(find . -path "./.git" -prune -o -type f -name "*.php" -perm -111 -print)
 if [[ -z "${exec_php}" ]]; then
     log_pass "Permissions fichiers conformes (aucun bit d'exécution sur les fichiers .php)"

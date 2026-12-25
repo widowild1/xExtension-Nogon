@@ -1,4 +1,4 @@
-/opt/freshrss/data/nogon-dead-links*.jsonl {
+/opt/freshrss/data/nogon-dead-*.jsonl {
     su www-data www-data
     monthly
     rotate 3
