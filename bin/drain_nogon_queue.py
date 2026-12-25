@@ -6,25 +6,27 @@ import json
 import time
 import glob
 import fcntl
+import hashlib
 import signal
 import subprocess
 import urllib.request
 import urllib.error
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from threading import Lock, Event
 
 DATA_DIR = os.getenv("FRESHRSS_DATA", "/opt/freshrss/data")
 STATUS_FILE = os.path.join(DATA_DIR, "nogon-drain-status.json")
-WORKERS = max(1, int(os.getenv("NOGON_WORKERS", "4")))
-BATCH_SIZE = min(100, max(1, int(os.getenv("NOGON_BATCH_SIZE", "50"))))
+WORKERS = max(1, int(os.getenv("NOGON_WORKERS", "2")))
+BATCH_SIZE = min(100, max(1, int(os.getenv("NOGON_BATCH_SIZE", "25"))))
 MAX_BATCH_BYTES = 20 * 1024 * 1024  # 20 MiB par lot (limite serveur par défaut : 40 MiB)
-REQUEST_DELAY = max(0.0, float(os.getenv("NOGON_DELAY", "0.0")))
+REQUEST_DELAY = max(0.0, float(os.getenv("NOGON_DELAY", "0.5")))
 USE_BATCH = os.getenv("NOGON_USE_BATCH", "1").strip().lower() not in ("0", "false", "no")
 NOGON_ORIGIN = os.getenv("NOGON_ORIGIN", "https://nogon.mojo.ovh").strip()
 BACKOFF_THRESHOLD = 3
 BACKOFF_SECONDS = 15
 PERMANENT_HTTP_ERRORS = {400, 404, 410, 422}
+MEDIA_EXTS = (".mp4", ".wmv", ".mkv", ".avi", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".gif", ".zip", ".rar")
 
 stop_event = Event()
 
@@ -53,7 +55,23 @@ def write_status(data):
 
 def find_queue_files():
     files = glob.glob(os.path.join(DATA_DIR, "nogon-queue-*.jsonl*"))
-    return sorted(f for f in files if not f.endswith((".lock", ".tmp")))
+    return sorted(f for f in files if not f.endswith((".lock", ".tmp", ".retry")))
+
+
+def count_lines_streaming(files):
+    """Compte le nombre total de lignes non vides sans charger le fichier en RAM."""
+    total = 0
+    for qf in files:
+        if not os.path.isfile(qf):
+            continue
+        try:
+            with open(qf, "rb") as f:
+                for line in f:
+                    if line.strip():
+                        total += 1
+        except OSError:
+            pass
+    return total
 
 
 def detect_username(queue_files):
@@ -102,7 +120,7 @@ def resolve_nogon_credentials(username):
         out = subprocess.check_output(
             ["php", "-r", php_code, "--", username, DATA_DIR],
             text=True,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL,
         ).strip()
         data = json.loads(out)
         base_url = env_url or data.get("api_url", "")
@@ -137,6 +155,11 @@ def acquire_lock(lock_path, max_wait=60):
     sys.exit(1)
 
 
+def url_digest(url):
+    """Empreinte compacte (8 octets) pour dédoublonner en RAM sans garder les URLs."""
+    return hashlib.blake2b(url.encode("utf-8", errors="ignore"), digest_size=8).digest()
+
+
 def post_json(url, api_token, body_obj, timeout=60):
     parsed_u = urllib.parse.urlsplit(url)
     origin = NOGON_ORIGIN or (f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else "")
@@ -144,7 +167,7 @@ def post_json(url, api_token, body_obj, timeout=60):
         "Content-Type": "application/json; charset=UTF-8",
         "Accept": "application/json",
         "Authorization": f"Bearer {api_token}",
-        "User-Agent": "FreshRSS-Nogon-Bulk/2.0",
+        "User-Agent": "FreshRSS-Nogon-Bulk/2.1-stream",
         "Origin": origin,
     }
     data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
@@ -172,7 +195,6 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads):
     """
     Envoie un lot via POST /api/batch ({"ops": [{"op": "add", ...}, ...]}).
     En cas de repli (endpoint absent ou erreur globale sur le lot), bascule sur /api/add.
-    Retourne une liste de tuples (outcome, code, payload).
     """
     ops = []
     for p in payloads:
@@ -203,7 +225,11 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads):
                     if not isinstance(item_res, dict):
                         outcomes.append(("sent", code, p))
                         continue
-                    item_code = int(item_res.get("status") or item_res.get("code") or (200 if item_res.get("ok", True) else 500))
+                    item_code = int(
+                        item_res.get("status")
+                        or item_res.get("code")
+                        or (200 if item_res.get("ok", True) else 500)
+                    )
                     err_msg = str(item_res.get("error") or "").lower()
                     if 200 <= item_code < 300 and not err_msg:
                         outcomes.append(("sent", item_code, p))
@@ -220,7 +246,6 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads):
         return [("retry", code, p) for p in payloads]
 
     except urllib.error.HTTPError as e:
-        # Si /api/batch n'existe pas ou rejette un élément du lot (400/422), repli unitaire sur /api/add
         if e.code in (400, 404, 405, 413, 422):
             return [(out, c, p) for p in payloads for out, c in [send_single_to_nogon(add_url, api_token, p)]]
         return [("retry", e.code, p) for p in payloads]
@@ -228,21 +253,57 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads):
         return [("retry", 0, p) for p in payloads]
 
 
-def chunk_payloads(payloads, max_items, max_bytes):
-    chunks = []
+def iter_stream_batches(queue_files, max_items, max_bytes):
+    """
+    Générateur streaming : lit les fichiers JSONL ligne par ligne,
+    filtre les médias, dédoublonne via un set d'empreintes blake2b (8 octets),
+    et émet des lots bornés en nombre d'éléments et en octets.
+    """
+    seen_hashes = set()
     cur_chunk = []
     cur_bytes = 32
-    for p in payloads:
-        p_bytes = len(json.dumps(p, ensure_ascii=False).encode("utf-8")) + 16
-        if cur_chunk and (len(cur_chunk) >= max_items or cur_bytes + p_bytes > max_bytes):
-            chunks.append(cur_chunk)
-            cur_chunk = []
-            cur_bytes = 32
-        cur_chunk.append(p)
-        cur_bytes += p_bytes
+    skipped_dups = 0
+
+    for qf in queue_files:
+        if not os.path.isfile(qf):
+            continue
+        with open(qf, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                payload = item.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                url = payload.get("url")
+                if not url:
+                    continue
+                if url.lower().split("?")[0].endswith(MEDIA_EXTS):
+                    skipped_dups += 1
+                    continue
+
+                digest = url_digest(url)
+                if digest in seen_hashes:
+                    skipped_dups += 1
+                    continue
+                seen_hashes.add(digest)
+
+                p_bytes = len(line.encode("utf-8", errors="ignore")) + 16
+                if cur_chunk and (len(cur_chunk) >= max_items or cur_bytes + p_bytes > max_bytes):
+                    yield cur_chunk
+                    cur_chunk = []
+                    cur_bytes = 32
+
+                cur_chunk.append(payload)
+                cur_bytes += p_bytes
+
     if cur_chunk:
-        chunks.append(cur_chunk)
-    return chunks
+        yield cur_chunk
 
 
 def main():
@@ -262,39 +323,18 @@ def main():
 
     batch_url = build_batch_url(add_url)
     base_queue_file = os.path.join(DATA_DIR, f"nogon-queue-{username}.jsonl")
+    retry_tmp_file = base_queue_file + ".retry.tmp"
     dead_letter_file = os.path.join(DATA_DIR, f"nogon-dead-{username}.jsonl")
     lock_file = base_queue_file + ".lock"
 
     mode_str = f"batch={batch_url} (lot={BATCH_SIZE})" if USE_BATCH else f"unitaire={add_url}"
-    print(f"[*] Cible : {mode_str} | workers={WORKERS}, delay={REQUEST_DELAY}s")
+    print(f"[*] Mode streaming | Cible : {mode_str} | workers={WORKERS}, delay={REQUEST_DELAY}s, origin={NOGON_ORIGIN}")
     print(f"[*] Verrouillage : {lock_file}")
     lock_fd = acquire_lock(lock_file, max_wait=60)
 
     try:
         queue_files = find_queue_files()
-        raw_items = []
-        for qf in queue_files:
-            if not os.path.isfile(qf):
-                continue
-            with open(qf, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            raw_items.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            pass
-
-        MEDIA_EXTS = (".mp4", ".wmv", ".mkv", ".avi", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".gif", ".zip", ".rar")
-        unique_items = {}
-        for item in raw_items:
-            payload = item.get("payload")
-            if isinstance(payload, dict) and payload.get("url"):
-                if payload["url"].lower().split("?")[0].endswith(MEDIA_EXTS):
-                    continue
-                unique_items[payload["url"]] = payload
-
-        total = len(unique_items)
+        total = count_lines_streaming(queue_files)
         if total == 0:
             for qf in queue_files:
                 try:
@@ -306,22 +346,30 @@ def main():
 
         write_status({
             "running": True, "processed": 0, "total": total, "pct": 0.0,
-            "sent": 0, "conflict": 0, "failed": 0, "dead": 0, "rate": 0.0, "eta_min": 0.0
+            "sent": 0, "conflict": 0, "failed": 0, "dead": 0, "rate": 0.0, "eta_min": 0.0,
         })
 
         start_time = time.time()
-        stats = {"sent": 0, "conflict": 0, "failed": 0, "dead": 0, "processed": 0, "consecutive_errors": 0}
+        stats = {
+            "sent": 0, "conflict": 0, "failed": 0, "dead": 0,
+            "processed": 0, "remaining": 0, "consecutive_errors": 0,
+        }
         stats_lock = Lock()
-        retry_payloads = []
-        dead_payloads = []
-        unprocessed_payloads = []
 
-        batches = chunk_payloads(list(unique_items.values()), BATCH_SIZE if USE_BATCH else 1, MAX_BATCH_BYTES)
+        retry_fh = open(retry_tmp_file, "w", encoding="utf-8")
+        dead_fh = open(dead_letter_file, "a", encoding="utf-8")
+
+        def write_retry(payloads):
+            now_ts = int(time.time())
+            for rp in payloads:
+                retry_fh.write(json.dumps({"queued_at": now_ts, "fetch": False, "payload": rp}, ensure_ascii=False) + "\n")
+                stats["remaining"] += 1
+            retry_fh.flush()
 
         def worker(batch):
             if stop_event.is_set():
                 with stats_lock:
-                    unprocessed_payloads.extend(batch)
+                    write_retry(batch)
                 return
 
             if USE_BATCH and len(batch) > 1:
@@ -343,11 +391,14 @@ def main():
                     elif outcome == "dead":
                         stats["dead"] += 1
                         stats["consecutive_errors"] = 0
-                        dead_payloads.append((code, payload))
+                        dead_fh.write(
+                            json.dumps({"failed_at": int(time.time()), "http_code": code, "payload": payload}, ensure_ascii=False) + "\n"
+                        )
+                        dead_fh.flush()
                     else:
                         stats["failed"] += 1
                         stats["consecutive_errors"] += 1
-                        retry_payloads.append(payload)
+                        write_retry([payload])
                         if stats["consecutive_errors"] >= BACKOFF_THRESHOLD:
                             stats["consecutive_errors"] = 0
                             should_backoff = True
@@ -355,18 +406,18 @@ def main():
                 p = stats["processed"]
                 elapsed = time.time() - start_time
                 rate = p / elapsed if elapsed > 0 else 0
-                pct = round((p / total) * 100, 1)
-                eta = round(((total - p) / rate) / 60, 1) if rate > 0 else 0
+                pct = round(min(100.0, (p / total) * 100), 1)
+                eta = round(((total - p) / rate) / 60, 1) if rate > 0 and total > p else 0.0
                 write_status({
                     "running": True, "processed": p, "total": total, "pct": pct,
                     "sent": stats["sent"], "conflict": stats["conflict"],
                     "failed": stats["failed"], "dead": stats["dead"],
-                    "rate": round(rate, 1), "eta_min": eta
+                    "rate": round(rate, 1), "eta_min": eta,
                 })
                 print(
                     f"\r[{pct}%] {p}/{total} | +{stats['sent']} ok | {stats['conflict']} vus | "
                     f"{stats['failed']} retry | {stats['dead']} morts | {rate:.1f} art/s",
-                    end=""
+                    end="",
                 )
                 sys.stdout.flush()
 
@@ -376,8 +427,33 @@ def main():
             elif REQUEST_DELAY > 0 and not stop_event.is_set():
                 stop_event.wait(REQUEST_DELAY)
 
-        with ThreadPoolExecutor(max_workers=WORKERS) as executor:
-            list(executor.map(worker, batches))
+        # Backpressure : au maximum WORKERS lots en vol simultanément en mémoire
+        max_in_flight = max(1, WORKERS * 2)
+        in_flight = set()
+        batch_iter = iter_stream_batches(queue_files, BATCH_SIZE if USE_BATCH else 1, MAX_BATCH_BYTES)
+
+        try:
+            with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+                for batch in batch_iter:
+                    if stop_event.is_set():
+                        with stats_lock:
+                            write_retry(batch)
+                        continue
+
+                    while len(in_flight) >= max_in_flight:
+                        done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            fut.result()
+
+                    in_flight.add(executor.submit(worker, batch))
+
+                while in_flight:
+                    done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        fut.result()
+        finally:
+            retry_fh.close()
+            dead_fh.close()
 
         for qf in queue_files:
             try:
@@ -385,33 +461,29 @@ def main():
             except OSError:
                 pass
 
-        remaining_items = retry_payloads + unprocessed_payloads
-        if remaining_items:
-            with open(base_queue_file, "a", encoding="utf-8") as f:
-                now_ts = int(time.time())
-                for rp in remaining_items:
-                    f.write(json.dumps({"queued_at": now_ts, "fetch": False, "payload": rp}) + "\n")
-
-        if dead_payloads:
-            with open(dead_letter_file, "a", encoding="utf-8") as f:
-                now_ts = int(time.time())
-                for code, dp in dead_payloads:
-                    f.write(json.dumps({"failed_at": now_ts, "http_code": code, "payload": dp}) + "\n")
+        if os.path.isfile(retry_tmp_file):
+            if os.path.getsize(retry_tmp_file) > 0:
+                os.replace(retry_tmp_file, base_queue_file)
+            else:
+                try:
+                    os.unlink(retry_tmp_file)
+                except OSError:
+                    pass
 
         if stop_event.is_set():
-            summary = f"Interrompu : {stats['sent']} indexés, {len(remaining_items)} conservés en file."
+            summary = f"Interrompu : {stats['sent']} indexés, {stats['remaining']} conservés en file."
         else:
             summary = (
                 f"Terminé : {stats['sent']} indexés, {stats['conflict']} déjà présents, "
                 f"{stats['failed']} à retenter, {stats['dead']} ignorés (404/410)."
             )
 
-        pct_final = round((stats["processed"] / total) * 100, 1) if total > 0 else 100.0
+        pct_final = round(min(100.0, (stats["processed"] / total) * 100), 1) if total > 0 else 100.0
         write_status({
             "running": False, "processed": stats["processed"], "total": total, "pct": pct_final,
             "sent": stats["sent"], "conflict": stats["conflict"],
             "failed": stats["failed"], "dead": stats["dead"],
-            "message": summary
+            "message": summary,
         })
         print(f"\n[+] {summary}")
 

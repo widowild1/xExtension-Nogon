@@ -9,9 +9,10 @@ User=www-data
 Group=www-data
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=900
+TimeoutStartSec=1800
 MemoryMax=256M
 Environment="NOGON_WORKERS=2"
 Environment="NOGON_BATCH_SIZE=25"
 Environment="NOGON_DELAY=0.5"
+Environment="NOGON_ORIGIN=https://nogon.mojo.ovh"
 ExecStart=/usr/local/bin/drain_nogon_queue.py
