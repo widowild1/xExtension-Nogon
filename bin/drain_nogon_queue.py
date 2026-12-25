@@ -418,10 +418,6 @@ def main():
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
-        try:
-            os.unlink(lock_file)
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":
