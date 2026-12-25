@@ -100,6 +100,30 @@ class DrainTests(unittest.TestCase):
         self.assertEqual("sent", result[0][0])
         self.assertEqual("https://nogon.example.com", captured["origin"])
 
+    def test_http_dead_letter_contains_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            incoming = os.path.join(directory, "nogon-queue-alice.jsonl.in")
+            Path(incoming).write_text(
+                json.dumps({"payload": {"url": "https://example.com/a"}}) + "\n",
+                encoding="utf-8",
+            )
+            nogon.stop_event.clear()
+            with patch.object(nogon, "DATA_DIR", directory), \
+                    patch.object(nogon, "USE_BATCH", False), \
+                    patch.object(nogon, "REQUEST_DELAY", 0), \
+                    patch.object(
+                        nogon, "resolve_nogon_credentials",
+                        return_value=("https://example.invalid/api/add", "token", True, ""),
+                    ), \
+                    patch.object(
+                        nogon, "send_single_to_nogon", return_value=("dead", 422),
+                    ):
+                self.assertTrue(nogon.drain_user("alice"))
+            dead_path = os.path.join(directory, "nogon-dead-alice.jsonl")
+            entry = json.loads(Path(dead_path).read_text(encoding="utf-8"))
+        self.assertEqual("http_422", entry["reason"])
+        self.assertEqual(422, entry["http_code"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,7 +33,19 @@ class DeadLetterTests(unittest.TestCase):
             Path(path).write_text(content, encoding="utf-8")
             entries = dead_letter.read_entries(directory, "alice")
             self.assertEqual("https://example.com/a", entries[0]["url"])
+            self.assertEqual("http_400", entries[0]["reason"])
             self.assertEqual(content, Path(path).read_text(encoding="utf-8"))
+
+    def test_legacy_http_entry_gets_reason_from_http_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "nogon-dead-alice.jsonl")
+            Path(path).write_text(json.dumps({
+                "failed_at": 1,
+                "http_code": 422,
+                "payload": {"url": "https://example.com/a"},
+            }) + "\n", encoding="utf-8")
+            entries = dead_letter.read_entries(directory, "alice")
+            self.assertEqual("http_422", entries[0]["reason"])
 
 
 if __name__ == "__main__":

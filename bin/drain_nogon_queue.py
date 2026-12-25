@@ -554,9 +554,12 @@ def drain_user(username, allow_env=False):
                     elif outcome == "dead":
                         stats["dead"] += 1
                         stats["consecutive_errors"] = 0
-                        dead_fh.write(
-                            json.dumps({"failed_at": int(time.time()), "http_code": code, "payload": payload}, ensure_ascii=False) + "\n"
-                        )
+                        dead_fh.write(json.dumps({
+                            "failed_at": int(time.time()),
+                            "reason": f"http_{code}",
+                            "http_code": code,
+                            "payload": payload,
+                        }, ensure_ascii=False) + "\n")
                         dead_fh.flush()
                     else:
                         stats["failed"] += 1

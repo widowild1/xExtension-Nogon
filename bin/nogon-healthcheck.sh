@@ -97,10 +97,12 @@ CSRF_PROBE=$(curl -s -i -X POST "${NOGON_BASE_URL}/api/batch" \
     -d '{"ops":[]}' --connect-timeout 5 --max-time 15)
 
 PROBE_CODE=$(echo "$CSRF_PROBE" | awk 'NR==1 {print $2}')
+BODY_ERR=$(printf '%s\n' "$CSRF_PROBE" | tail -n 1)
 if [[ "$PROBE_CODE" == "200" || "$PROBE_CODE" == "201" || "$PROBE_CODE" == "204" ]]; then
     ok "Authentification Bearer + CSRF (Origin: ${NOGON_ORIGIN}) validés sur /api/batch (HTTP ${PROBE_CODE})"
+elif [[ "$PROBE_CODE" == "400" ]] && printf '%s\n' "$BODY_ERR" | jq -e '.error == "empty batch"' >/dev/null 2>&1; then
+    ok "Authentification Bearer + CSRF (Origin: ${NOGON_ORIGIN}) validés sur /api/batch (HTTP 400 sur ops vide : ${BODY_ERR})"
 elif [[ "$PROBE_CODE" == "403" ]]; then
-    BODY_ERR=$(echo "$CSRF_PROBE" | tail -n 1)
     err "Rejet HTTP 403 sur /api/batch : ${BODY_ERR:-Jeton invalide ou CSRF refusé}"
 else
     err "Réponse inattendue sur /api/batch : HTTP ${PROBE_CODE}"
