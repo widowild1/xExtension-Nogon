@@ -69,18 +69,50 @@ final class NogonExtension extends Minz_Extension {
         $this->registerTranslates();
 
         if (Minz_Request::isPost()) {
+            if (!FreshRSS_Auth::hasAccess('admin')) {
+                Minz_Error::error(403);
+                return;
+            }
             $this->saveSettingsFromRequest();
         }
+    }
+
+    private static function normalizeHttpUrl(string $url, string $default): string {
+        $url = rtrim(trim($url), '/');
+        if ($url === '') {
+            return $default;
+        }
+        $parts = parse_url($url);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])
+            || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)) {
+            return $default;
+        }
+        return $url;
+    }
+
+    private static function normalizeOrigin(string $origin): string {
+        $origin = rtrim(trim($origin), '/');
+        if ($origin === '') {
+            return '';
+        }
+        $parts = parse_url($origin);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])
+            || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)
+            || isset($parts['query']) || isset($parts['fragment']) || isset($parts['user']) || isset($parts['pass'])
+            || (isset($parts['path']) && $parts['path'] !== '' && $parts['path'] !== '/')) {
+            return '';
+        }
+        return $origin;
     }
 
     public function saveSettingsFromRequest(): void {
         // Minz_Request::param() échappe le HTML par défaut. Les paramètres sont
         // stockés pour un usage HTTP/JSON, pas pour un rendu HTML.
-        $apiUrl = rtrim((string)Minz_Request::param('api_url', '', true), '/');
+        $apiUrl = self::normalizeHttpUrl((string)Minz_Request::param('api_url', '', true), self::DEFAULT_URL);
         $endpointPath = '/' . ltrim((string)Minz_Request::param('endpoint_path', '', true), '/');
 
         $this->setUserConfigurationValue('api_url', $apiUrl !== '' ? $apiUrl : self::DEFAULT_URL);
-        $this->setUserConfigurationValue('api_origin', rtrim(trim((string)Minz_Request::param('api_origin', '', true)), '/'));
+        $this->setUserConfigurationValue('api_origin', self::normalizeOrigin((string)Minz_Request::param('api_origin', '', true)));
         $this->setUserConfigurationValue('endpoint_path', $endpointPath !== '/' ? $endpointPath : self::DEFAULT_ENDPOINT);
 
         // Si le champ est laissé vide, on conserve le token précédemment enregistré
@@ -102,7 +134,7 @@ final class NogonExtension extends Minz_Extension {
         $this->setUserConfigurationValue('extra_tracking_params', trim((string)Minz_Request::param('extra_tracking_params', '', true)));
         $this->setUserConfigurationValue('flaresolverr_enabled', !empty(Minz_Request::param('flaresolverr_enabled', '')));
 
-        $flareUrl = rtrim(trim((string)Minz_Request::param('flaresolverr_url', '', true)), '/');
+        $flareUrl = self::normalizeHttpUrl((string)Minz_Request::param('flaresolverr_url', '', true), self::DEFAULT_FLARE_URL);
         $this->setUserConfigurationValue('flaresolverr_url', $flareUrl !== '' ? $flareUrl : self::DEFAULT_FLARE_URL);
         $this->setUserConfigurationValue('flaresolverr_timeout', max(10, min(300, (int)Minz_Request::param('flaresolverr_timeout', '60'))));
         $this->setUserConfigurationValue('flush_seconds', max(10, min(600, (int)Minz_Request::param('flush_seconds', '40'))));
@@ -110,7 +142,7 @@ final class NogonExtension extends Minz_Extension {
 
     public function getApiUrl(): string {
         $val = (string)$this->getUserConfigurationValue('api_url');
-        return $val !== '' ? $val : self::DEFAULT_URL;
+        return self::normalizeHttpUrl($val, self::DEFAULT_URL);
     }
 
     public function getApiOrigin(): string {
@@ -169,7 +201,7 @@ final class NogonExtension extends Minz_Extension {
 
     public function getFlareUrl(): string {
         $val = (string)$this->getUserConfigurationValue('flaresolverr_url');
-        return $val !== '' ? $val : self::DEFAULT_FLARE_URL;
+        return self::normalizeHttpUrl($val, self::DEFAULT_FLARE_URL);
     }
 
     public function getFlareTimeout(): int {
@@ -345,9 +377,9 @@ final class NogonExtension extends Minz_Extension {
     }
 
     private function buildOrigin(): string {
-        $configured = $this->getApiOrigin();
+        $configured = self::normalizeOrigin($this->getApiOrigin());
         if ($configured !== '') {
-            return rtrim($configured, '/');
+            return $configured;
         }
         $parts = parse_url($this->getApiUrl());
         if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {

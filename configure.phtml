@@ -35,11 +35,7 @@ foreach ($scriptsToVerify as $scriptPath) {
         continue;
     }
     if (!is_executable($scriptPath)) {
-        @chmod($scriptPath, 0755);
-        clearstatcache(true, $scriptPath);
-        if (!is_executable($scriptPath)) {
-            $nonExecutableScripts[] = $scriptPath;
-        }
+        $nonExecutableScripts[] = $scriptPath;
     }
 }
 $drainScriptReady = empty($missingScripts) && empty($nonExecutableScripts);

@@ -138,7 +138,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
     }
 
     private function runConfigurationTask(callable $task): void {
-        if (!FreshRSS_Auth::hasAccess()) {
+        if (!FreshRSS_Auth::hasAccess('admin')) {
             Minz_Error::error(403);
             return;
         }
@@ -198,7 +198,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
     }
 
     public function drainAction(): void {
-        if (!FreshRSS_Auth::hasAccess() || !Minz_Request::isPost() || !FreshRSS_Auth::isCsrfOk()) {
+        if (!FreshRSS_Auth::hasAccess('admin') || !Minz_Request::isPost() || !FreshRSS_Auth::isCsrfOk()) {
             Minz_Error::error(403);
             return;
         }
@@ -261,7 +261,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
     }
 
     public function drainStopAction(): void {
-        if (!FreshRSS_Auth::hasAccess() || !Minz_Request::isPost() || !FreshRSS_Auth::isCsrfOk()) {
+        if (!FreshRSS_Auth::hasAccess('admin') || !Minz_Request::isPost() || !FreshRSS_Auth::isCsrfOk()) {
             Minz_Error::error(403);
             return;
         }
@@ -295,13 +295,14 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
 
         $user = $this->currentUsername();
         $running = $this->isDrainRunning($user);
-        $scriptCheck = $this->checkDrainScript();
+        $scriptPath = '/usr/local/bin/drain_nogon_queue.py';
+        $scriptReady = is_file($scriptPath) && is_executable($scriptPath);
         $ext = $this->nogonExtension();
         $statusFile = $ext !== null ? $ext->drainStatusPath() : (DATA_PATH . '/nogon-drain-status-' . NogonExtension::sanitizeUsername($user) . '.json');
         $data = [
             'running' => $running,
-            'script_ok' => $scriptCheck['ok'],
-            'script_error' => $scriptCheck['error'],
+            'script_ok' => $scriptReady,
+            'script_error' => $scriptReady ? '' : 'Script absent ou non exécutable : ' . $scriptPath,
         ];
 
         if (is_file($statusFile)) {

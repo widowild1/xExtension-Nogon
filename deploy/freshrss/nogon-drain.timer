@@ -2,8 +2,8 @@
 Description=Exécution périodique du dépilage Nogon
 
 [Timer]
-OnBootSec=1min
-OnUnitActiveSec=2min
+OnCalendar=*:0/2
+Persistent=true
 Unit=nogon-drain.service
 
 [Install]

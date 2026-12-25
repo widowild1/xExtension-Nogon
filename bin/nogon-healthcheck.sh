@@ -41,6 +41,11 @@ else
     err "Aucun api_token trouvé dans $CONFIG_FILE"; exit 1
 fi
 
+AUTH_HEADER_FILE=$(mktemp)
+chmod 600 "$AUTH_HEADER_FILE"
+trap 'rm -f "$AUTH_HEADER_FILE"' EXIT
+printf 'Authorization: Bearer %s\n' "$NOGON_TOKEN" > "$AUTH_HEADER_FILE"
+
 if systemctl is-active --quiet nogon-drain.timer; then
     NEXT_RUN=$(systemctl show nogon-drain.timer -p NextElapseUSecRealtime --value)
     ok "Timer nogon-drain.timer actif (prochain passage : ${NEXT_RUN:-imminent})"
@@ -88,7 +93,7 @@ fi
 CSRF_PROBE=$(curl -s -i -X POST "${NOGON_BASE_URL}/api/batch" \
     -H "Content-Type: application/json" \
     -H "Origin: ${NOGON_ORIGIN}" \
-    -H "Authorization: Bearer ${NOGON_TOKEN}" \
+    -H "@${AUTH_HEADER_FILE}" \
     -d '{"ops":[]}' --connect-timeout 5 --max-time 15)
 
 PROBE_CODE=$(echo "$CSRF_PROBE" | awk 'NR==1 {print $2}')
@@ -102,14 +107,14 @@ else
 fi
 
 echo -e "\n${CYAN}3. Indexation & Embeddings Nogon${NC}"
-STATS_JSON=$(curl -s -H "Authorization: Bearer ${NOGON_TOKEN}" \
+STATS_JSON=$(curl -s -H "@${AUTH_HEADER_FILE}" \
     -H "Accept: application/json" \
     "${NOGON_BASE_URL}/api/stats" --connect-timeout 5 --max-time 15 || echo "{}")
 
 if echo "$STATS_JSON" | jq -e . >/dev/null 2>&1 && [[ "$STATS_JSON" != "{}" ]]; then
     echo "$STATS_JSON" | jq -r 'to_entries[] | select(.key != "recent_searches") | "  [INFO] \(.key): \(.value)"'
 else
-    SEARCH_JSON=$(curl -s -H "Authorization: Bearer ${NOGON_TOKEN}" \
+    SEARCH_JSON=$(curl -s -H "@${AUTH_HEADER_FILE}" \
         -H "Accept: application/json" \
         "${NOGON_BASE_URL}/api/search?q=&limit=1" --connect-timeout 5 --max-time 15 || echo "{}")
     TOTAL_DOCS=$(echo "$SEARCH_JSON" | jq -r '.total // .count // "inconnu"' 2>/dev/null || echo "inconnu")
