@@ -49,13 +49,17 @@ else
     ok "Service nogon-drain.service sain (dernier statut : ${LAST_RESULT:-success})"
 fi
 
-if [[ -f "$QUEUE_FILE" ]]; then
-    Q_COUNT=$(wc -l < "$QUEUE_FILE" | tr -d ' ')
-    if [[ "$Q_COUNT" -gt 500 ]]; then
-        warn "File d'attente élevée : ${Q_COUNT} articles en attente"
-    else
-        ok "File d'attente active : ${Q_COUNT} article(s) en attente de dépilage"
+Q_COUNT=0
+for qf in "$QUEUE_FILE" "${QUEUE_FILE}.in" "${QUEUE_FILE}.processing"; do
+    if [[ -f "$qf" ]]; then
+        c=$(wc -l < "$qf" | tr -d ' ')
+        Q_COUNT=$((Q_COUNT + c))
     fi
+done
+if [[ "$Q_COUNT" -gt 500 ]]; then
+    warn "File d'attente élevée : ${Q_COUNT} articles en attente"
+elif [[ "$Q_COUNT" -gt 0 ]]; then
+    ok "File d'attente active : ${Q_COUNT} article(s) en attente de dépilage"
 else
     ok "File d'attente vide (0 article en attente)"
 fi
