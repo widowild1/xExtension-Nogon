@@ -31,7 +31,7 @@ Vérifier les permissions de `/usr/local/bin/drain_nogon_queue.py`, des scripts 
 ```bash
 bin/nogon-status --user <utilisateur>
 bin/nogon-eta
-bin/nogon-dead-letter --user <utilisateur>
+python3 bin/nogon-dead-letter --user <utilisateur>
 bin/nogon-healthcheck.sh
 ```
 
