@@ -155,6 +155,14 @@ def acquire_lock(lock_path, max_wait=60):
     sys.exit(1)
 
 
+
+def is_valid_http_url(url):
+    try:
+        u = urllib.parse.urlsplit(str(url).strip())
+    except Exception:
+        return False
+    return u.scheme in ("http", "https") and bool(u.netloc) and "." in u.netloc
+
 def url_digest(url):
     """Empreinte compacte (8 octets) pour dédoublonner en RAM sans garder les URLs."""
     return hashlib.blake2b(url.encode("utf-8", errors="ignore"), digest_size=8).digest()
@@ -281,7 +289,8 @@ def iter_stream_batches(queue_files, max_items, max_bytes):
                 if not isinstance(payload, dict):
                     continue
                 url = payload.get("url")
-                if not url:
+                if not url or not is_valid_http_url(url):
+                    skipped_dups += 1
                     continue
                 if url.lower().split("?")[0].endswith(MEDIA_EXTS):
                     skipped_dups += 1
