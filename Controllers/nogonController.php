@@ -221,7 +221,6 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
         }
 
         $user = $this->currentUsername();
-        @unlink(DATA_PATH . '/nogon-queue-' . $user . '.jsonl.lock');
 
         $statusFile = DATA_PATH . '/nogon-drain-status.json';
         @file_put_contents($statusFile, json_encode([
@@ -260,7 +259,6 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
 
         exec('/usr/bin/pkill -f "drain_nogon_queue\.py"');
         $user = $this->currentUsername();
-        @unlink(DATA_PATH . '/nogon-queue-' . $user . '.jsonl.lock');
 
         $statusFile = DATA_PATH . '/nogon-drain-status.json';
         if (is_file($statusFile)) {

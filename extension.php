@@ -452,14 +452,13 @@ final class NogonExtension extends Minz_Extension {
         $headers = [
             'Content-Type: application/json; charset=UTF-8',
             'Accept: application/json',
-            'Origin: same-origin',
+            'Origin: https://nogon.mojo.ovh',
             'User-Agent: FreshRSS-Nogon-Client/2.5.1',
         ];
 
         $token = $this->getApiToken();
         if ($token !== '') {
             $headers[] = 'Authorization: Bearer ' . $token;
-            $headers[] = 'Origin: same-origin';
         }
 
         $targetUrl = rtrim($this->getApiUrl(), '/') . '/' . ltrim($this->getEndpointPath(), '/');
@@ -810,7 +809,7 @@ final class NogonExtension extends Minz_Extension {
         $token = $this->getApiToken();
         if ($token !== '') {
             $headers[] = 'Authorization: Bearer ' . $token;
-            $headers[] = 'Origin: same-origin';
+            $headers[] = 'Origin: https://nogon.mojo.ovh';
         }
 
         curl_setopt_array($ch, [
