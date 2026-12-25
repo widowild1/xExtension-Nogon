@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Inspecte les dead-letters Nogon sans modifier les fichiers."""
+
+import argparse
+from collections import Counter
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+from urllib.parse import urlsplit, urlunsplit
+
+
+def sanitize_username(username):
+    original = username or "_"
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]", "_", original) or "_"
+    if sanitized != original:
+        sanitized += "~" + hashlib.sha256(original.encode("utf-8")).hexdigest()[:12]
+    return sanitized
+
+
+def safe_url(value):
+    try:
+        parts = urlsplit(str(value or ""))
+        if not parts.scheme or not parts.netloc or not parts.hostname:
+            return "[URL invalide]"
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = host + (f":{parts.port}" if parts.port else "")
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return "[URL invalide]"
+
+
+def read_entries(data_dir, user=None, reason=None):
+    file_user = sanitize_username(user) if user else "*"
+    pattern = os.path.join(data_dir, f"nogon-dead-{file_user}.jsonl")
+    entries = []
+    for path in sorted(glob.glob(pattern)):
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line_number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    data = {"reason": "invalid_json"}
+                if reason and data.get("reason") != reason:
+                    continue
+                payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+                entries.append({
+                    "file": os.path.basename(path),
+                    "line": line_number,
+                    "failed_at": data.get("failed_at"),
+                    "reason": data.get("reason", "unknown"),
+                    "http_code": data.get("http_code"),
+                    "url": safe_url(payload.get("url")),
+                })
+    return entries
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", default=os.getenv("FRESHRSS_DATA", "/opt/freshrss/data"))
+    parser.add_argument("--user", help="Filtrer sur un nom FreshRSS réel")
+    parser.add_argument("--reason", help="Filtrer sur une raison de dead-letter")
+    parser.add_argument("--json", action="store_true", help="Sortir les entrées en JSON")
+    parser.add_argument("--limit", type=int, default=20, help="Nombre maximal d’entrées affichées")
+    args = parser.parse_args()
+
+    try:
+        entries = read_entries(args.data_dir, args.user, args.reason)
+    except OSError as exc:
+        print(f"Lecture impossible : {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(entries[:max(0, args.limit)], ensure_ascii=False, indent=2))
+        return 0
+
+    counts = Counter(entry["reason"] for entry in entries)
+    print(f"Dead-letters : {len(entries)} entrée(s)")
+    for reason, count in sorted(counts.items()):
+        print(f"  {reason}: {count}")
+    for entry in entries[:max(0, args.limit)]:
+        print(
+            f"  {entry['file']}:{entry['line']} | {entry['reason']} | "
+            f"HTTP {entry['http_code'] or '-'} | {entry['url']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
