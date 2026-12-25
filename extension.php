@@ -296,7 +296,14 @@ final class NogonExtension extends Minz_Extension {
         if (count($state) > 3000) {
             $state = array_slice($state, -3000, null, true);
         }
-        file_put_contents($this->stateFilePath(), json_encode($state, JSON_UNESCAPED_SLASHES), LOCK_EX);
+        $file = $this->stateFilePath();
+        $tmp = $file . '.tmp.' . getmypid();
+        $encoded = json_encode($state, JSON_UNESCAPED_SLASHES);
+        if ($encoded !== false && @file_put_contents($tmp, $encoded, LOCK_EX) !== false) {
+            if (!@rename($tmp, $file)) {
+                @unlink($tmp);
+            }
+        }
     }
 
     /** @return array{sent:int,failed:int} */
@@ -518,24 +525,44 @@ final class NogonExtension extends Minz_Extension {
     /** @param array<string,mixed> $payload */
     private function enqueue(array $payload, bool $fetch = false): bool {
         $path = $this->queuePath();
-        if (is_file($path) && (int)filesize($path) > self::MAX_QUEUE_BYTES) {
-            Minz_Log::error('Nogon: file pleine (' . self::MAX_QUEUE_BYTES . ' octets). Rejet : ' . ($payload['url'] ?? ''));
-            return false;
-        }
-
         $line = json_encode(['queued_at' => time(), 'fetch' => $fetch, 'payload' => $payload], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($line === false || @file_put_contents($path, $line . "\n", FILE_APPEND | LOCK_EX) === false) {
-            Minz_Log::error('Nogon: écriture impossible dans la file ' . $path);
+        if ($line === false) {
+            Minz_Log::error('Nogon: sérialisation JSON impossible pour la file ' . $path);
             return false;
         }
 
-        return true;
+        $lock = @fopen($path . '.lock', 'c');
+        if ($lock === false || !flock($lock, LOCK_EX)) {
+            if (is_resource($lock)) {
+                fclose($lock);
+            }
+            Minz_Log::error('Nogon: verrouillage impossible pour la file ' . $path);
+            return false;
+        }
+
+        try {
+            clearstatcache(true, $path);
+            if (is_file($path) && (int)filesize($path) > self::MAX_QUEUE_BYTES) {
+                Minz_Log::error('Nogon: file pleine (' . self::MAX_QUEUE_BYTES . ' octets). Rejet : ' . ($payload['url'] ?? ''));
+                return false;
+            }
+
+            if (@file_put_contents($path, $line . "\n", FILE_APPEND | LOCK_EX) === false) {
+                Minz_Log::error('Nogon: écriture impossible dans la file ' . $path);
+                return false;
+            }
+
+            return true;
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
     }
 
     public function queueSize(): int {
         $path = $this->queuePath();
         $count = 0;
-        foreach ([$path . '.processing', $path] as $file) {
+        foreach ([$path . '.processing', $path . '.in', $path] as $file) {
             if (is_file($file)) {
                 $fh = @fopen($file, 'rb');
                 if ($fh !== false) {
@@ -550,127 +577,159 @@ final class NogonExtension extends Minz_Extension {
     }
 
     /**
-     * Traitement de la file en conservant toujours la version la plus récente d'un article.
+     * Traitement en streaming de la file d'attente avec verrouillage producteur/consommateur séparé.
      * @return array{sent:int,dropped:int,remaining:int}
      */
     public function flushQueue(int $limit = 100, int $maxSeconds = 40): array {
         $result = ['sent' => 0, 'dropped' => 0, 'remaining' => 0];
         $path = $this->queuePath();
+        $incoming = $path . '.in';
         $proc = $path . '.processing';
 
-        if (!is_file($path) && !is_file($proc)) {
+        if (!is_file($path) && !is_file($incoming) && !is_file($proc)) {
             return $result;
         }
 
-        $lock = @fopen($path . '.lock', 'c');
-        if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
-            if (is_resource($lock)) {
-                fclose($lock);
+        $consumeLock = @fopen($path . '.consume.lock', 'c');
+        if ($consumeLock === false || !flock($consumeLock, LOCK_EX | LOCK_NB)) {
+            if (is_resource($consumeLock)) {
+                fclose($consumeLock);
             }
             $result['remaining'] = $this->queueSize();
             return $result;
         }
 
         try {
-            if (is_file($path)) {
-                $incoming = $path . '.in';
-                if (@rename($path, $incoming)) {
-                    $inFh = @fopen($incoming, 'rb');
-                    $procFh = @fopen($proc, 'ab');
-                    if ($inFh && $procFh) {
-                        stream_copy_to_stream($inFh, $procFh);
+            // Rotation atomique sous verrou d'écriture court pour ne jamais bloquer enqueue()
+            if (is_file($path) && !is_file($incoming)) {
+                $writeLock = @fopen($path . '.lock', 'c');
+                if ($writeLock !== false && flock($writeLock, LOCK_EX)) {
+                    try {
+                        if (is_file($path)) {
+                            @rename($path, $incoming);
+                        }
+                    } finally {
+                        flock($writeLock, LOCK_UN);
+                        fclose($writeLock);
                     }
-                    if ($inFh) fclose($inFh);
-                    if ($procFh) fclose($procFh);
-                    @unlink($incoming);
+                } else {
+                    if (is_resource($writeLock)) {
+                        fclose($writeLock);
+                    }
                 }
+            }
+
+            if (is_file($incoming)) {
+                $inFh = @fopen($incoming, 'rb');
+                $procFh = @fopen($proc, 'ab');
+                if ($inFh && $procFh) {
+                    stream_copy_to_stream($inFh, $procFh);
+                }
+                if ($inFh) fclose($inFh);
+                if ($procFh) fclose($procFh);
+                @unlink($incoming);
             }
 
             if (!is_file($proc)) {
                 return $result;
             }
 
-            // Dédoublonnage : on charge les éléments en mémoire sans le HTML lourd
-            // et on conserve la dernière version (la plus récente).
-            $itemsByUrl = [];
             $readFh = @fopen($proc, 'rb');
-            if ($readFh !== false) {
-                while (($line = fgets($readFh)) !== false) {
-                    $line = trim($line);
-                    if ($line === '') continue;
-                    $item = json_decode($line, true);
-                    if (is_array($item) && isset($item['payload']['url'])) {
-                        $itemsByUrl[(string)$item['payload']['url']] = $item;
-                    }
-                }
+            if ($readFh === false) {
+                $result['remaining'] = $this->queueSize();
+                return $result;
+            }
+
+            $procTmp = $proc . '.tmp.' . getmypid();
+            $outFh = @fopen($procTmp, 'wb');
+            if ($outFh === false) {
                 fclose($readFh);
+                $result['remaining'] = $this->queueSize();
+                return $result;
             }
 
             $deadline = time() + max(5, $maxSeconds);
             $processed = 0;
-            $kept = [];
+            $remaining = 0;
 
-            foreach ($itemsByUrl as $url => $item) {
-                if ($processed >= $limit || self::$circuitOpen || time() >= $deadline) {
-                    $kept[] = $item;
-                    continue;
-                }
-
-                $payload = $item['payload'];
-                if (!empty($item['fetch']) && $this->isFlareEnabled()) {
-                    if (self::$flareDown) {
-                        $kept[] = $item;
+            try {
+                while (($rawLine = fgets($readFh)) !== false) {
+                    $trimmed = trim($rawLine);
+                    if ($trimmed === '') {
                         continue;
                     }
 
-                    $processed++;
-                    $page = $this->fetchHtml($url);
-                    if ($page['status'] === 'ok') {
-                        $payload['html'] = $page['html'];
-                        unset($payload['text']);
-                        $item['fetch'] = false;
-                    } elseif ($page['status'] === 'down') {
-                        $kept[] = $item;
+                    if ($processed >= $limit || self::$circuitOpen || time() >= $deadline) {
+                        fputs($outFh, $trimmed . "\n");
+                        $remaining++;
                         continue;
-                    } else {
-                        $item['fetch_attempts'] = (int)($item['fetch_attempts'] ?? 0) + 1;
-                        if ($item['fetch_attempts'] < 3) {
-                            $kept[] = $item;
+                    }
+
+                    $item = json_decode($trimmed, true);
+                    if (!is_array($item) || !isset($item['payload']['url'])) {
+                        continue;
+                    }
+
+                    $url = (string)$item['payload']['url'];
+                    $payload = $item['payload'];
+
+                    if (!empty($item['fetch']) && $this->isFlareEnabled()) {
+                        if (self::$flareDown) {
+                            fputs($outFh, $trimmed . "\n");
+                            $remaining++;
                             continue;
                         }
-                        $item['fetch'] = false;
-                    }
-                } else {
-                    $processed++;
-                }
 
-                $status = $this->postPayload($payload);
-                if ($status === 'ok') {
-                    $result['sent']++;
-                } elseif ($status === 'retry') {
-                    $item['payload'] = $payload;
-                    $kept[] = $item;
-                } else {
-                    $result['dropped']++;
+                        $processed++;
+                        $page = $this->fetchHtml($url);
+                        if ($page['status'] === 'ok') {
+                            $payload['html'] = $page['html'];
+                            unset($payload['text']);
+                            $item['fetch'] = false;
+                        } elseif ($page['status'] === 'down') {
+                            fputs($outFh, $trimmed . "\n");
+                            $remaining++;
+                            continue;
+                        } else {
+                            $item['fetch_attempts'] = (int)($item['fetch_attempts'] ?? 0) + 1;
+                            if ($item['fetch_attempts'] < 3) {
+                                fputs($outFh, json_encode($item, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+                                $remaining++;
+                                continue;
+                            }
+                            $item['fetch'] = false;
+                        }
+                    } else {
+                        $processed++;
+                    }
+
+                    $status = $this->postPayload($payload);
+                    if ($status === 'ok') {
+                        $result['sent']++;
+                    } elseif ($status === 'retry') {
+                        $item['payload'] = $payload;
+                        fputs($outFh, json_encode($item, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+                        $remaining++;
+                    } else {
+                        $result['dropped']++;
+                    }
                 }
+            } finally {
+                fclose($readFh);
+                fclose($outFh);
             }
 
-            if ($kept === []) {
+            if ($remaining === 0) {
+                @unlink($procTmp);
                 @unlink($proc);
             } else {
-                $outFh = @fopen($proc, 'wb');
-                if ($outFh !== false) {
-                    foreach ($kept as $item) {
-                        fputs($outFh, json_encode($item, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
-                    }
-                    fclose($outFh);
-                }
+                @rename($procTmp, $proc);
             }
 
-            $result['remaining'] = count($kept);
+            $result['remaining'] = $remaining;
         } finally {
-            flock($lock, LOCK_UN);
-            fclose($lock);
+            flock($consumeLock, LOCK_UN);
+            fclose($consumeLock);
         }
 
         return $result;
