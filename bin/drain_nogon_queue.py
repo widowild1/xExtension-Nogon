@@ -21,6 +21,7 @@ BATCH_SIZE = min(100, max(1, int(os.getenv("NOGON_BATCH_SIZE", "50"))))
 MAX_BATCH_BYTES = 20 * 1024 * 1024  # 20 MiB par lot (limite serveur par défaut : 40 MiB)
 REQUEST_DELAY = max(0.0, float(os.getenv("NOGON_DELAY", "0.0")))
 USE_BATCH = os.getenv("NOGON_USE_BATCH", "1").strip().lower() not in ("0", "false", "no")
+NOGON_ORIGIN = os.getenv("NOGON_ORIGIN", "https://nogon.mojo.ovh").strip()
 BACKOFF_THRESHOLD = 3
 BACKOFF_SECONDS = 15
 PERMANENT_HTTP_ERRORS = {400, 404, 410, 422}
@@ -138,15 +139,14 @@ def acquire_lock(lock_path, max_wait=60):
 
 def post_json(url, api_token, body_obj, timeout=60):
     parsed_u = urllib.parse.urlsplit(url)
-    origin = f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else ""
+    origin = NOGON_ORIGIN or (f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else "")
     headers = {
         "Content-Type": "application/json; charset=UTF-8",
         "Accept": "application/json",
         "Authorization": f"Bearer {api_token}",
         "User-Agent": "FreshRSS-Nogon-Bulk/2.0",
-        "Origin": "same-origin",
+        "Origin": origin,
     }
-    headers["Origin"] = "same-origin"
     data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
