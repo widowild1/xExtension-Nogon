@@ -12,7 +12,7 @@ DEFAULT_DATA_DIR = os.getenv("FRESHRSS_DATA", "/opt/freshrss/data")
 def get_worker_pids():
     try:
         out = subprocess.check_output(
-            ["pgrep", "-f", r"drain_hister_queue\.py"], text=True, stderr=subprocess.DEVNULL
+            ["pgrep", "-f", r"drain_nogon_queue\.py"], text=True, stderr=subprocess.DEVNULL
         ).strip()
         return out.splitlines() if out else []
     except subprocess.CalledProcessError:
@@ -23,7 +23,7 @@ def count_lines(data_dir, pattern):
     total = 0
     files = [
         f for f in glob.glob(os.path.join(data_dir, pattern))
-        if not f.endswith((".lock", ".tmp"))
+        if not f.endswith((".lock", ".consume.lock", ".tmp"))
     ]
     for path in files:
         try:
@@ -34,8 +34,19 @@ def count_lines(data_dir, pattern):
     return total, len(files)
 
 
-def render(data_dir):
-    status_file = os.path.join(data_dir, "hister-drain-status.json")
+def latest_status_file(data_dir, user=None):
+    if user:
+        candidate = os.path.join(data_dir, f"nogon-drain-status-{user}.json")
+        if os.path.isfile(candidate):
+            return candidate
+    candidates = glob.glob(os.path.join(data_dir, "nogon-drain-status*.json"))
+    if not candidates:
+        return os.path.join(data_dir, "nogon-drain-status.json")
+    return max(candidates, key=os.path.getmtime)
+
+
+def render(data_dir, user=None):
+    status_file = latest_status_file(data_dir, user)
     pids = get_worker_pids()
     running_proc = len(pids) > 0
 
@@ -58,8 +69,10 @@ def render(data_dir):
     eta = data.get("eta_min", 0.0)
     msg = data.get("message", "")
 
-    queue_lines, queue_files = count_lines(data_dir, "hister-queue-*.jsonl*")
-    dead_lines, _ = count_lines(data_dir, "hister-dead-*.jsonl")
+    queue_pattern = f"nogon-queue-{user}.jsonl*" if user else "nogon-queue-*.jsonl*"
+    dead_pattern = f"nogon-dead-{user}.jsonl" if user else "nogon-dead-*.jsonl"
+    queue_lines, queue_files = count_lines(data_dir, queue_pattern)
+    dead_lines, _ = count_lines(data_dir, dead_pattern)
 
     width = 30
     filled = int(width * min(100.0, max(0.0, pct)) / 100.0)
@@ -80,19 +93,20 @@ def render(data_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Suivi du dépilage Hister en CLI")
+    parser = argparse.ArgumentParser(description="Suivi du dépilage Nogon en CLI")
     parser.add_argument("-w", "--watch", action="store_true", help="Rafraîchir en continu toutes les 2s")
     parser.add_argument("-d", "--data-dir", default=DEFAULT_DATA_DIR, help="Répertoire data de FreshRSS")
+    parser.add_argument("-u", "--user", default=None, help="Filtrer sur un utilisateur FreshRSS")
     args = parser.parse_args()
 
     if not args.watch:
-        output, _ = render(args.data_dir)
+        output, _ = render(args.data_dir, args.user)
         print(output)
         return
 
     try:
         while True:
-            output, is_running = render(args.data_dir)
+            output, is_running = render(args.data_dir, args.user)
             print("\033[2J\033[H" + output, flush=True)
             if not is_running:
                 break
