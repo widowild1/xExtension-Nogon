@@ -43,8 +43,11 @@
             body: bodyData.toString()
         })
         .then(function (res) {
-            return res.json().catch(function () {
-                return { status: res.ok ? 'ok' : 'error' };
+            return res.json().then(function (data) {
+                return res.ok ? data : { status: 'error' };
+            }).catch(function () {
+                // Une réponse 200 non-JSON n'est pas une confirmation d'envoi.
+                return { status: 'error' };
             });
         })
         .then(function (data) {

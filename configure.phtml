@@ -3,9 +3,9 @@ declare(strict_types=1);
 /** @var NogonExtension $this */
 $this->registerTranslates();
 
-$currentUser = NogonExtension::sanitizeUsername(Minz_User::name());
+$currentUser = (string)Minz_User::name();
 $drainStatusFile = $this->drainStatusPath();
-$drainPattern = escapeshellarg('drain_nogon_queue\.py.*--user ' . preg_quote($currentUser, '/'));
+$drainPattern = escapeshellarg('drain_nogon_queue\.py.*--user ' . preg_quote($currentUser, '/') . '([[:space:]]|$)');
 $drainRunning = !empty(trim((string)@shell_exec('/usr/bin/pgrep -f ' . $drainPattern)));
 $drainData = is_file($drainStatusFile) ? json_decode((string)file_get_contents($drainStatusFile), true) : null;
 $pct = isset($drainData['pct']) ? (float)$drainData['pct'] : 0.0;

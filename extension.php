@@ -19,12 +19,31 @@ final class NogonExtension extends Minz_Extension {
 
     #[\Override]
     public function init(): void {
-        // Protection contre le dépassement PostgreSQL bigint (erreur 22003) causé par les clients Google Reader API
-        foreach (['ot', 'nt'] as $param) {
-            if (isset($_GET[$param]) && is_numeric($_GET[$param]) && strlen((string)$_GET[$param]) > 10) {
-                $_GET[$param] = substr((string)$_GET[$param], 0, 10);
+        // Ne pas tronquer des curseurs Google Reader : cela peut sauter des
+        // articles. Convertir seulement les unités de timestamp reconnues et
+        // neutraliser les valeurs longues non reconnues pour éviter le dépassement bigint.
+        $isGoogleReader = isset($_SERVER['REQUEST_URI'])
+            && strpos($_SERVER['REQUEST_URI'], '/api/greader.php/') !== false;
+        if ($isGoogleReader) {
+            foreach (['ot', 'nt'] as $param) {
+                if (!isset($_GET[$param]) || !is_scalar($_GET[$param])) {
+                    continue;
+                }
+                $value = (string)$_GET[$param];
+                if (!ctype_digit($value) || strlen($value) <= 10) {
+                    continue;
+                }
+                $length = strlen($value);
+                if ($length === 13) {
+                    $normalized = (string)intdiv((int)$value, 1000); // millisecondes
+                } elseif ($length === 16) {
+                    $normalized = (string)intdiv((int)$value, 1000000); // microsecondes
+                } else {
+                    $normalized = '0';
+                }
+                $_GET[$param] = $normalized;
                 if (isset($_REQUEST[$param])) {
-                    $_REQUEST[$param] = $_GET[$param];
+                    $_REQUEST[$param] = $normalized;
                 }
             }
         }
@@ -55,20 +74,22 @@ final class NogonExtension extends Minz_Extension {
     }
 
     public function saveSettingsFromRequest(): void {
-        $apiUrl = rtrim((string)Minz_Request::param('api_url', ''), '/');
-        $endpointPath = '/' . ltrim((string)Minz_Request::param('endpoint_path', ''), '/');
+        // Minz_Request::param() échappe le HTML par défaut. Les paramètres sont
+        // stockés pour un usage HTTP/JSON, pas pour un rendu HTML.
+        $apiUrl = rtrim((string)Minz_Request::param('api_url', '', true), '/');
+        $endpointPath = '/' . ltrim((string)Minz_Request::param('endpoint_path', '', true), '/');
 
         $this->setUserConfigurationValue('api_url', $apiUrl !== '' ? $apiUrl : self::DEFAULT_URL);
-        $this->setUserConfigurationValue('api_origin', rtrim(trim((string)Minz_Request::param('api_origin', '')), '/'));
+        $this->setUserConfigurationValue('api_origin', rtrim(trim((string)Minz_Request::param('api_origin', '', true)), '/'));
         $this->setUserConfigurationValue('endpoint_path', $endpointPath !== '/' ? $endpointPath : self::DEFAULT_ENDPOINT);
 
         // Si le champ est laissé vide, on conserve le token précédemment enregistré
-        $rawToken = trim((string)Minz_Request::param('api_token', ''));
+        $rawToken = trim((string)Minz_Request::param('api_token', '', true));
         if ($rawToken !== '') {
             $this->setUserConfigurationValue('api_token', $rawToken);
         }
 
-        $this->setUserConfigurationValue('default_tags', (string)Minz_Request::param('default_tags', ''));
+        $this->setUserConfigurationValue('default_tags', (string)Minz_Request::param('default_tags', '', true));
         $this->setUserConfigurationValue('include_category_tag', !empty(Minz_Request::param('include_category_tag', '')));
         $this->setUserConfigurationValue('include_feed_tag', !empty(Minz_Request::param('include_feed_tag', '')));
         $this->setUserConfigurationValue('include_entry_tags', !empty(Minz_Request::param('include_entry_tags', '')));
@@ -78,10 +99,10 @@ final class NogonExtension extends Minz_Extension {
         $this->setUserConfigurationValue('sync_labeled', !empty(Minz_Request::param('sync_labeled', '')));
         $this->setUserConfigurationValue('verify_ssl', !empty(Minz_Request::param('verify_ssl', '')));
         $this->setUserConfigurationValue('clean_tracking', !empty(Minz_Request::param('clean_tracking', '')));
-        $this->setUserConfigurationValue('extra_tracking_params', trim((string)Minz_Request::param('extra_tracking_params', '')));
+        $this->setUserConfigurationValue('extra_tracking_params', trim((string)Minz_Request::param('extra_tracking_params', '', true)));
         $this->setUserConfigurationValue('flaresolverr_enabled', !empty(Minz_Request::param('flaresolverr_enabled', '')));
 
-        $flareUrl = rtrim(trim((string)Minz_Request::param('flaresolverr_url', '')), '/');
+        $flareUrl = rtrim(trim((string)Minz_Request::param('flaresolverr_url', '', true)), '/');
         $this->setUserConfigurationValue('flaresolverr_url', $flareUrl !== '' ? $flareUrl : self::DEFAULT_FLARE_URL);
         $this->setUserConfigurationValue('flaresolverr_timeout', max(10, min(300, (int)Minz_Request::param('flaresolverr_timeout', '60'))));
         $this->setUserConfigurationValue('flush_seconds', max(10, min(600, (int)Minz_Request::param('flush_seconds', '40'))));
@@ -171,13 +192,15 @@ final class NogonExtension extends Minz_Extension {
     }
 
     public function addSendLink(FreshRSS_Entry $entry): FreshRSS_Entry {
+        // _url() renvoie déjà une URL échappée pour le HTML : ne pas la
+        // encoder une seconde fois dans data-action.
         $sendUrl = _url('nogon', 'send');
         $title = _t('ext.nogon.send_button_title');
 
         $entry->_content(
             $entry->content()
             . '<p class="nogon-action"><button type="button" class="nogon-send-btn"'
-            . ' data-action="' . htmlspecialchars($sendUrl, ENT_QUOTES, 'UTF-8') . '"'
+            . ' data-action="' . $sendUrl . '"'
             . ' data-id="' . htmlspecialchars((string)$entry->id(), ENT_QUOTES, 'UTF-8') . '"'
             . ' data-csrf="' . FreshRSS_Auth::csrfToken() . '"'
             . ' data-i18n-sending="' . htmlspecialchars(_t('ext.nogon.js_sending'), ENT_QUOTES, 'UTF-8') . '"'
@@ -250,7 +273,7 @@ final class NogonExtension extends Minz_Extension {
         };
 
         try {
-            if (method_exists($entry, 'labels')) {
+            if (is_callable([$entry, 'labels'])) {
                 $labels = $entry->labels();
                 if (is_array($labels)) {
                     array_map($collect, $labels);
@@ -262,6 +285,9 @@ final class NogonExtension extends Minz_Extension {
                     $rows = $tagDao->getTagsForEntry((string)$entry->id());
                     if (is_iterable($rows)) {
                         foreach ($rows as $row) {
+                            if (is_array($row) && array_key_exists('checked', $row) && !$row['checked']) {
+                                continue;
+                            }
                             $collect($row);
                         }
                     }
@@ -280,7 +306,21 @@ final class NogonExtension extends Minz_Extension {
     }
 
     public static function sanitizeUsername(?string $user): string {
-        $sanitized = preg_replace('/[^A-Za-z0-9_.-]/', '_', (string)($user ?? '_'));
+        $original = (string)($user ?? '_');
+        $sanitized = preg_replace('/[^A-Za-z0-9_.-]/', '_', $original);
+        if ($sanitized === null || $sanitized === '') {
+            return '_';
+        }
+        if ($sanitized !== $original) {
+            // '~' est interdit dans un nom FreshRSS : le suffixe ne peut donc
+            // pas collisionner avec le nom assaini d'un autre compte.
+            $sanitized .= '~' . substr(hash('sha256', $original), 0, 12);
+        }
+        return $sanitized;
+    }
+
+    private static function legacySanitizeUsername(string $user): string {
+        $sanitized = preg_replace('/[^A-Za-z0-9_.-]/', '_', $user);
         return ($sanitized !== null && $sanitized !== '') ? $sanitized : '_';
     }
 
@@ -290,6 +330,18 @@ final class NogonExtension extends Minz_Extension {
 
     public function drainLogPath(): string {
         return DATA_PATH . '/nogon-drain-' . self::sanitizeUsername(Minz_User::name()) . '.log';
+    }
+
+    private function urlForLog(string $url): string {
+        $parts = parse_url($url);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+            return '[URL invalide]';
+        }
+        // Ne pas journaliser les identifiants, la query string ou le fragment,
+        // qui peuvent contenir des tokens ou des informations personnelles.
+        return $parts['scheme'] . '://' . $parts['host']
+            . (isset($parts['port']) ? ':' . $parts['port'] : '')
+            . ($parts['path'] ?? '');
     }
 
     private function buildOrigin(): string {
@@ -380,7 +432,12 @@ final class NogonExtension extends Minz_Extension {
                 }
                 $seen[$id] = true;
 
-                $signature = md5(implode('|', $this->buildTags($entry, true)));
+                $payload = $this->buildPayload($entry, true);
+                if ($payload === null) {
+                    $result['failed']++;
+                    continue;
+                }
+                $signature = md5(serialize($payload));
                 if (($state[$id] ?? '') === $signature) {
                     continue;
                 }
@@ -389,8 +446,10 @@ final class NogonExtension extends Minz_Extension {
                     break 2;
                 }
 
-                $status = $this->submit($entry, true, false, false);
-                if ($status === 'sent' || $status === 'queued') {
+                // Une synchronisation marquée doit aboutir à un envoi confirmé ;
+                // elle ne doit pas créer une file silencieuse ni valider un queued.
+                $status = $this->submit($entry, true, false, true);
+                if ($status === 'sent') {
                     $state[$id] = $signature;
                     $result['sent']++;
                 } else {
@@ -506,13 +565,20 @@ final class NogonExtension extends Minz_Extension {
         }
 
         $targetUrl = rtrim($this->getApiUrl(), '/') . '/' . ltrim($this->getEndpointPath(), '/');
+        $jsonPayload = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($jsonPayload === false) {
+            Minz_Log::error('Nogon: payload JSON invalide pour ' . (string)($payload['url'] ?? 'article'));
+            return $this->archiveQueuePayload($payload, 'json_encode_failed') ? 'drop' : 'retry';
+        }
 
         $ch = curl_init();
         curl_setopt_array($ch, [
             CURLOPT_URL => $targetUrl,
             CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            CURLOPT_POSTFIELDS => $jsonPayload,
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
             CURLOPT_CONNECTTIMEOUT => 2,
             CURLOPT_TIMEOUT => isset($payload['html']) ? 30 : 25,
             CURLOPT_HTTPHEADER => $headers,
@@ -534,27 +600,88 @@ final class NogonExtension extends Minz_Extension {
         }
 
         if ($httpCode >= 200 && $httpCode < 300) {
-            Minz_Log::debug('Nogon: envoyé ' . $url . ' (HTTP ' . $httpCode . ')');
+            Minz_Log::debug('Nogon: envoyé ' . $this->urlForLog($url) . ' (HTTP ' . $httpCode . ')');
             return 'ok';
         }
 
         if ($httpCode === 409) {
-            Minz_Log::debug('Nogon: déjà présent ' . $url . ' (HTTP 409)');
+            Minz_Log::debug('Nogon: déjà présent ' . $this->urlForLog($url) . ' (HTTP 409)');
             return 'ok';
         }
 
-        if ($httpCode === 0 || $httpCode === 401 || $httpCode === 403 || $httpCode === 408 || $httpCode === 429 || $httpCode >= 500) {
+        if ($httpCode === 401 || $httpCode === 403) {
+            Minz_Log::error('Nogon: authentification refusée (HTTP ' . $httpCode . '), payload archivé');
+            return $this->archiveQueuePayload($payload, 'authentication_failed', $httpCode) ? 'drop' : 'retry';
+        }
+
+        if ($httpCode === 0 || $httpCode === 408 || $httpCode === 429 || $httpCode >= 500) {
             self::$circuitOpen = true;
             Minz_Log::warning('Nogon: HTTP ' . $httpCode . ', envois suspendus. ' . mb_substr((string)$response, 0, 150));
             return 'retry';
         }
 
-        Minz_Log::error('Nogon: refus HTTP ' . $httpCode . ' pour ' . $url . ' : ' . mb_substr((string)$response, 0, 150));
-        return 'drop';
+        Minz_Log::error('Nogon: refus HTTP ' . $httpCode . ' pour ' . $this->urlForLog($url) . ' : ' . mb_substr((string)$response, 0, 150));
+        return $this->archiveQueuePayload($payload, 'http_' . $httpCode, $httpCode) ? 'drop' : 'retry';
     }
 
     private function queuePath(): string {
-        return DATA_PATH . '/nogon-queue-' . self::sanitizeUsername(Minz_User::name()) . '.jsonl';
+        $user = (string)Minz_User::name();
+        $path = DATA_PATH . '/nogon-queue-' . self::sanitizeUsername($user) . '.jsonl';
+        $legacy = DATA_PATH . '/nogon-queue-' . self::legacySanitizeUsername($user) . '.jsonl';
+        if ($legacy === $path || is_file($path)) {
+            return $path;
+        }
+
+        // Migration des anciennes files sans effacement. Le verrou est pris
+        // avant tout renommage pour ne pas entrer en concurrence avec enqueue().
+        $lock = @fopen($path . '.lock', 'c');
+        if ($lock === false || !flock($lock, LOCK_EX)) {
+            if (is_resource($lock)) {
+                fclose($lock);
+            }
+            return $path;
+        }
+        try {
+            if (!is_file($path)) {
+                foreach (['', '.in', '.processing'] as $suffix) {
+                    if (is_file($legacy . $suffix) && !is_file($path . $suffix)) {
+                        @rename($legacy . $suffix, $path . $suffix);
+                    }
+                }
+            }
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+        return $path;
+    }
+
+    private function archiveInvalidQueueLine(string $raw): bool {
+        $path = DATA_PATH . '/nogon-dead-' . self::sanitizeUsername(Minz_User::name()) . '.jsonl';
+        $line = json_encode([
+            'failed_at' => time(),
+            'reason' => 'invalid_queue_line',
+            'raw' => $raw,
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($line === false) {
+            return false;
+        }
+        return @file_put_contents($path, $line . "\n", FILE_APPEND | LOCK_EX) !== false;
+    }
+
+    /** @param array<string,mixed> $payload */
+    private function archiveQueuePayload(array $payload, string $reason, int $httpCode = 0): bool {
+        $path = DATA_PATH . '/nogon-dead-' . self::sanitizeUsername(Minz_User::name()) . '.jsonl';
+        $line = json_encode([
+            'failed_at' => time(),
+            'reason' => $reason,
+            'http_code' => $httpCode,
+            'payload' => $payload,
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($line === false) {
+            return false;
+        }
+        return @file_put_contents($path, $line . "\n", FILE_APPEND | LOCK_EX) !== false;
     }
 
     /** @param array<string,mixed> $payload */
@@ -635,34 +762,27 @@ final class NogonExtension extends Minz_Extension {
         }
 
         try {
-            // Rotation atomique sous verrou d'écriture court pour ne jamais bloquer enqueue()
-            if (is_file($path) && !is_file($incoming)) {
-                $writeLock = @fopen($path . '.lock', 'c');
-                if ($writeLock !== false && flock($writeLock, LOCK_EX)) {
-                    try {
-                        if (is_file($path)) {
-                            @rename($path, $incoming);
+            // Rotation atomique : aucune copie puis suppression. Si une file de
+            // traitement existe déjà, on la conserve et on traitera les autres
+            // fichiers aux passages suivants.
+            if (!is_file($proc)) {
+                if (is_file($incoming)) {
+                    @rename($incoming, $proc);
+                } elseif (is_file($path)) {
+                    $writeLock = @fopen($path . '.lock', 'c');
+                    if ($writeLock !== false && flock($writeLock, LOCK_EX)) {
+                        try {
+                            if (is_file($path) && !is_file($proc) && !is_file($incoming)) {
+                                @rename($path, $proc);
+                            }
+                        } finally {
+                            flock($writeLock, LOCK_UN);
+                            fclose($writeLock);
                         }
-                    } finally {
-                        flock($writeLock, LOCK_UN);
-                        fclose($writeLock);
-                    }
-                } else {
-                    if (is_resource($writeLock)) {
+                    } elseif (is_resource($writeLock)) {
                         fclose($writeLock);
                     }
                 }
-            }
-
-            if (is_file($incoming)) {
-                $inFh = @fopen($incoming, 'rb');
-                $procFh = @fopen($proc, 'ab');
-                if ($inFh && $procFh) {
-                    stream_copy_to_stream($inFh, $procFh);
-                }
-                if ($inFh) fclose($inFh);
-                if ($procFh) fclose($procFh);
-                @unlink($incoming);
             }
 
             if (!is_file($proc)) {
@@ -686,6 +806,11 @@ final class NogonExtension extends Minz_Extension {
             $deadline = time() + max(5, $maxSeconds);
             $processed = 0;
             $remaining = 0;
+            $writeLine = static function ($fh, string $line): void {
+                if (fputs($fh, $line . "\n") === false) {
+                    throw new \RuntimeException('Échec d’écriture de la file de traitement');
+                }
+            };
 
             try {
                 while (($rawLine = fgets($readFh)) !== false) {
@@ -695,13 +820,21 @@ final class NogonExtension extends Minz_Extension {
                     }
 
                     if ($processed >= $limit || self::$circuitOpen || time() >= $deadline) {
-                        fputs($outFh, $trimmed . "\n");
+                        $writeLine($outFh, $trimmed);
                         $remaining++;
                         continue;
                     }
 
                     $item = json_decode($trimmed, true);
                     if (!is_array($item) || !isset($item['payload']['url'])) {
+                        if ($this->archiveInvalidQueueLine($trimmed)) {
+                            $result['dropped']++;
+                        } else {
+                            // Si la dead-letter est indisponible, conserver la
+                            // ligne plutôt que de la perdre.
+                            $writeLine($outFh, $trimmed);
+                            $remaining++;
+                        }
                         continue;
                     }
 
@@ -710,7 +843,7 @@ final class NogonExtension extends Minz_Extension {
 
                     if (!empty($item['fetch']) && $this->isFlareEnabled()) {
                         if (self::$flareDown) {
-                            fputs($outFh, $trimmed . "\n");
+                            $writeLine($outFh, $trimmed);
                             $remaining++;
                             continue;
                         }
@@ -722,13 +855,13 @@ final class NogonExtension extends Minz_Extension {
                             unset($payload['text']);
                             $item['fetch'] = false;
                         } elseif ($page['status'] === 'down') {
-                            fputs($outFh, $trimmed . "\n");
+                            $writeLine($outFh, $trimmed);
                             $remaining++;
                             continue;
                         } else {
                             $item['fetch_attempts'] = (int)($item['fetch_attempts'] ?? 0) + 1;
                             if ($item['fetch_attempts'] < 3) {
-                                fputs($outFh, json_encode($item, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+                                $writeLine($outFh, json_encode($item, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
                                 $remaining++;
                                 continue;
                             }
@@ -743,12 +876,16 @@ final class NogonExtension extends Minz_Extension {
                         $result['sent']++;
                     } elseif ($status === 'retry') {
                         $item['payload'] = $payload;
-                        fputs($outFh, json_encode($item, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+                        $writeLine($outFh, json_encode($item, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
                         $remaining++;
                     } else {
                         $result['dropped']++;
                     }
                 }
+            } catch (\Throwable $e) {
+                Minz_Log::error('Nogon: traitement de file interrompu (' . $e->getMessage() . ')');
+                $result['remaining'] = $this->queueSize();
+                return $result;
             } finally {
                 fclose($readFh);
                 fclose($outFh);
@@ -756,9 +893,15 @@ final class NogonExtension extends Minz_Extension {
 
             if ($remaining === 0) {
                 @unlink($procTmp);
-                @unlink($proc);
-            } else {
-                @rename($procTmp, $proc);
+                if (is_file($proc) && !@unlink($proc)) {
+                    Minz_Log::error('Nogon: suppression de la file traitée impossible');
+                    $result['remaining'] = $this->queueSize();
+                    return $result;
+                }
+            } elseif (!@rename($procTmp, $proc)) {
+                Minz_Log::error('Nogon: remplacement de la file traitée impossible');
+                $result['remaining'] = $this->queueSize();
+                return $result;
             }
 
             $result['remaining'] = $remaining;
@@ -855,7 +998,7 @@ final class NogonExtension extends Minz_Extension {
 
         // Blocage SSRF avant tout appel à FlareSolverr
         if (!$this->isSafeUrlForScraping($url)) {
-            Minz_Log::warning('Nogon Anti-SSRF: tentative de scraping bloquée pour ' . $url);
+            Minz_Log::warning('Nogon Anti-SSRF: tentative de scraping bloquée pour ' . $this->urlForLog($url));
             return ['status' => 'fail', 'html' => null];
         }
 
@@ -871,6 +1014,8 @@ final class NogonExtension extends Minz_Extension {
             ], JSON_UNESCAPED_SLASHES),
             CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
             CURLOPT_CONNECTTIMEOUT => 3,
             CURLOPT_TIMEOUT => $timeout + 15,
         ]);
@@ -890,15 +1035,25 @@ final class NogonExtension extends Minz_Extension {
         $solution = is_array($data) ? ($data['solution'] ?? null) : null;
 
         if (!is_array($data) || ($data['status'] ?? '') !== 'ok' || !is_array($solution)) {
-            Minz_Log::warning('Nogon: FlareSolverr n\'a pas pu charger ' . $url . ' : ' . mb_substr((string)($data['message'] ?? $httpCode), 0, 150));
+            Minz_Log::warning('Nogon: FlareSolverr n\'a pas pu charger ' . $this->urlForLog($url) . ' : ' . mb_substr((string)($data['message'] ?? $httpCode), 0, 150));
             return ['status' => 'fail', 'html' => null];
         }
 
         $pageStatus = (int)($solution['status'] ?? 0);
         $html = (string)($solution['response'] ?? '');
+        $finalUrl = trim((string)($solution['url'] ?? ''));
+        if ($finalUrl === '') {
+            $finalUrl = $url;
+        }
+        // FlareSolverr peut suivre une redirection : valider aussi l'URL finale
+        // lorsqu'elle est fournie dans sa réponse.
+        if (!$this->isSafeUrlForScraping($finalUrl)) {
+            Minz_Log::warning('Nogon Anti-SSRF: URL finale bloquée pour ' . $this->urlForLog($finalUrl));
+            return ['status' => 'fail', 'html' => null];
+        }
 
         if ($pageStatus < 200 || $pageStatus >= 300 || trim($html) === '' || strlen($html) > self::MAX_HTML_BYTES) {
-            Minz_Log::warning('Nogon: page invalide via FlareSolverr (' . $url . ', statut ' . $pageStatus . ').');
+            Minz_Log::warning('Nogon: page invalide via FlareSolverr (' . $this->urlForLog($url) . ', statut ' . $pageStatus . ').');
             return ['status' => 'fail', 'html' => null];
         }
 
@@ -910,6 +1065,8 @@ final class NogonExtension extends Minz_Extension {
         curl_setopt_array($ch, [
             CURLOPT_URL => $this->getFlareUrl() . '/',
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
             CURLOPT_CONNECTTIMEOUT => 3,
             CURLOPT_TIMEOUT => 8,
         ]);
@@ -951,6 +1108,8 @@ final class NogonExtension extends Minz_Extension {
         curl_setopt_array($ch, [
             CURLOPT_URL => $targetUrl,
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
             CURLOPT_CONNECTTIMEOUT => 3,
             CURLOPT_TIMEOUT => 8,
             CURLOPT_HTTPHEADER => $headers,
@@ -1023,12 +1182,21 @@ final class NogonExtension extends Minz_Extension {
                 }
                 $seen[$id] = true;
                 $new++;
-                $last = $id;
 
                 $payload = $this->buildPayload($entry, false);
-                if ($payload !== null && $this->enqueue($payload, $fetch)) {
-                    $queued++;
+                if ($payload === null) {
+                    // Article sans lien : impossible à envoyer, mais ne pas bloquer
+                    // définitivement le curseur sur cet article.
+                    $last = $id;
+                    continue;
                 }
+                if (!$this->enqueue($payload, $fetch)) {
+                    // Ne pas avancer au-delà d'un article non stocké : il sera
+                    // retenté au prochain appel.
+                    break;
+                }
+                $queued++;
+                $last = $id;
             }
 
             if ($new === 0) {
