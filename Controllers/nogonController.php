@@ -74,8 +74,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
         if ($user === '') {
             $user = Minz_Session::paramString('currentUser');
         }
-        $sanitized = preg_replace('/[^a-zA-Z0-9_-]/', '_', $user);
-        return ($sanitized !== null && $sanitized !== '') ? $sanitized : '_';
+        return NogonExtension::sanitizeUsername($user);
     }
 
     /**
@@ -114,8 +113,13 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
         return ['ok' => true, 'error' => ''];
     }
 
-    private function isDrainRunning(): bool {
-        $output = @shell_exec('/usr/bin/pgrep -f "drain_nogon_queue\.py"');
+    private function drainProcessPattern(string $user): string {
+        return 'drain_nogon_queue\\.py.*--user ' . preg_quote($user, '/');
+    }
+
+    private function isDrainRunning(string $user): bool {
+        $pattern = escapeshellarg($this->drainProcessPattern($user));
+        $output = @shell_exec('/usr/bin/pgrep -f ' . $pattern);
         return is_string($output) && trim($output) !== '';
     }
 
@@ -215,14 +219,13 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
             return;
         }
 
-        if ($this->isDrainRunning()) {
-            $this->backToConfiguration('Le dépilage est déjà en cours d\'exécution.', true);
+        $user = $this->currentUsername();
+        if ($this->isDrainRunning($user)) {
+            $this->backToConfiguration(_t('ext.nogon.drain_already_running'), true);
             return;
         }
 
-        $user = $this->currentUsername();
-
-        $statusFile = DATA_PATH . '/nogon-drain-status.json';
+        $statusFile = $ext->drainStatusPath();
         @file_put_contents($statusFile, json_encode([
             'running' => true,
             'processed' => 0,
@@ -234,7 +237,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
             'dead' => 0,
             'rate' => 0.0,
             'eta_min' => 0.0,
-            'message' => 'Initialisation du dépilage...',
+            'message' => _t('ext.nogon.drain_init'),
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
 
         $envVars = sprintf(
@@ -243,12 +246,13 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
             escapeshellarg($user)
         );
 
-        $logFile = escapeshellarg(DATA_PATH . '/nogon-drain.log');
-        $cmd = "{$envVars} /usr/bin/nohup /usr/bin/python3 -u /usr/local/bin/drain_nogon_queue.py </dev/null > {$logFile} 2>&1 &";
+        $logFile = escapeshellarg($ext->drainLogPath());
+        $userArg = escapeshellarg($user);
+        $cmd = "{$envVars} /usr/bin/nohup /usr/bin/python3 -u /usr/local/bin/drain_nogon_queue.py --user {$userArg} </dev/null > {$logFile} 2>&1 &";
         exec($cmd);
         usleep(400000);
 
-        $this->backToConfiguration('🚀 Dépilage lancé en arrière-plan avec succès !', true);
+        $this->backToConfiguration(_t('ext.nogon.drain_started'), true);
     }
 
     public function drainStopAction(): void {
@@ -257,20 +261,22 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
             return;
         }
 
-        exec('/usr/bin/pkill -f "drain_nogon_queue\.py"');
         $user = $this->currentUsername();
+        $pattern = escapeshellarg($this->drainProcessPattern($user));
+        exec('/usr/bin/pkill -f ' . $pattern);
 
-        $statusFile = DATA_PATH . '/nogon-drain-status.json';
+        $ext = $this->nogonExtension();
+        $statusFile = $ext !== null ? $ext->drainStatusPath() : (DATA_PATH . '/nogon-drain-status-' . $user . '.json');
         if (is_file($statusFile)) {
             $data = json_decode((string)file_get_contents($statusFile), true);
             if (is_array($data)) {
                 $data['running'] = false;
-                $data['message'] = 'Traitement interrompu manuellement.';
+                $data['message'] = _t('ext.nogon.drain_stopped_msg');
                 @file_put_contents($statusFile, json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
             }
         }
 
-        $this->backToConfiguration('Arrêt du dépilage demandé.', true);
+        $this->backToConfiguration(_t('ext.nogon.drain_stop_requested'), true);
     }
 
     public function drainStatusAction(): void {
@@ -282,9 +288,11 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
         $this->view->_layout(false);
         header('Content-Type: application/json; charset=UTF-8');
 
-        $running = $this->isDrainRunning();
+        $user = $this->currentUsername();
+        $running = $this->isDrainRunning($user);
         $scriptCheck = $this->checkDrainScript();
-        $statusFile = DATA_PATH . '/nogon-drain-status.json';
+        $ext = $this->nogonExtension();
+        $statusFile = $ext !== null ? $ext->drainStatusPath() : (DATA_PATH . '/nogon-drain-status-' . $user . '.json');
         $data = [
             'running' => $running,
             'script_ok' => $scriptCheck['ok'],
@@ -298,7 +306,6 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
             }
         }
 
-        $ext = $this->nogonExtension();
         $data['queue_size'] = $ext !== null ? $ext->queueSize() : 0;
 
         echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
