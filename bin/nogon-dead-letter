@@ -47,17 +47,18 @@ def read_entries(data_dir, user=None, reason=None):
                     data = json.loads(line)
                 except json.JSONDecodeError:
                     data = {"reason": "invalid_json"}
-                if reason and data.get("reason") != reason:
+                entry_reason = data.get("reason")
+                if not entry_reason and data.get("http_code"):
+                    entry_reason = f"http_{data['http_code']}"
+                entry_reason = entry_reason or "unknown"
+                if reason and entry_reason != reason:
                     continue
                 payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-                reason = data.get("reason")
-                if not reason and data.get("http_code"):
-                    reason = f"http_{data['http_code']}"
                 entries.append({
                     "file": os.path.basename(path),
                     "line": line_number,
                     "failed_at": data.get("failed_at"),
-                    "reason": reason or "unknown",
+                    "reason": entry_reason,
                     "http_code": data.get("http_code"),
                     "url": safe_url(payload.get("url")),
                 })
