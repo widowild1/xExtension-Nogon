@@ -36,6 +36,13 @@ class DeadLetterTests(unittest.TestCase):
             self.assertEqual("http_400", entries[0]["reason"])
             self.assertEqual(content, Path(path).read_text(encoding="utf-8"))
 
+    def test_scalar_json_lines_are_invalid_not_crashing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "nogon-dead-alice.jsonl")
+            Path(path).write_text("null\n[]\n", encoding="utf-8")
+            entries = dead_letter.read_entries(directory, "alice")
+            self.assertEqual(["invalid_payload", "invalid_payload"], [entry["reason"] for entry in entries])
+
     def test_legacy_http_entries_get_reasons_and_filter_correctly(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "nogon-dead-alice.jsonl")

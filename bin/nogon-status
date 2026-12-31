@@ -32,7 +32,7 @@ def get_worker_pids(user=None):
         return []
 
 
-def count_lines(data_dir, pattern):
+def count_lines(data_dir, pattern, errors=None):
     total = 0
     files = [
         f for f in glob.glob(os.path.join(data_dir, pattern))
@@ -42,8 +42,9 @@ def count_lines(data_dir, pattern):
         try:
             with open(path, "rb") as f:
                 total += sum(1 for _ in f)
-        except OSError:
-            pass
+        except OSError as exc:
+            if errors is not None:
+                errors.append(f"{os.path.basename(path)} : {exc}")
     return total, len(files)
 
 
@@ -64,12 +65,16 @@ def render(data_dir, user=None):
     running_proc = len(pids) > 0
 
     data = {}
+    errors = []
     if os.path.isfile(status_file):
         try:
             with open(status_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"statut illisible : {exc}")
+    if not isinstance(data, dict):
+        errors.append("statut JSON invalide")
+        data = {}
 
     processed = data.get("processed", 0)
     total = data.get("total", 0)
@@ -85,8 +90,8 @@ def render(data_dir, user=None):
     file_user = sanitize_username(user) if user else None
     queue_pattern = f"nogon-queue-{file_user}.jsonl*" if file_user else "nogon-queue-*.jsonl*"
     dead_pattern = f"nogon-dead-{file_user}.jsonl" if file_user else "nogon-dead-*.jsonl"
-    queue_lines, queue_files = count_lines(data_dir, queue_pattern)
-    dead_lines, _ = count_lines(data_dir, dead_pattern)
+    queue_lines, queue_files = count_lines(data_dir, queue_pattern, errors)
+    dead_lines, _ = count_lines(data_dir, dead_pattern, errors)
 
     width = 30
     filled = int(width * min(100.0, max(0.0, pct)) / 100.0)
@@ -103,6 +108,8 @@ def render(data_dir, user=None):
     ]
     if msg and not running_proc:
         lines.append(f"Bilan       : {msg}")
+    if errors:
+        lines.append("Erreurs     : " + " | ".join(errors))
     return "\n".join(lines), running_proc
 
 

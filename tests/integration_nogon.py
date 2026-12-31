@@ -14,6 +14,11 @@ import urllib.error
 import urllib.request
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="Autoriser l’appel réseau")
@@ -58,11 +63,13 @@ def main():
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(request, timeout=args.timeout) as response:
             status = response.getcode()
             raw = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         print(f"Échec HTTP {exc.code} sur {batch_url}", file=sys.stderr)
+        exc.close()
         return 1
     except Exception as exc:
         print(f"Erreur réseau : {exc}", file=sys.stderr)

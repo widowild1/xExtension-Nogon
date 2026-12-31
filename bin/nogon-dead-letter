@@ -2,6 +2,7 @@
 """Inspecte les dead-letters Nogon sans modifier les fichiers."""
 
 import argparse
+import base64
 from collections import Counter
 import glob
 import hashlib
@@ -34,35 +35,51 @@ def safe_url(value):
         return "[URL invalide]"
 
 
-def read_entries(data_dir, user=None, reason=None):
+def iter_entries(data_dir, user=None, reason=None):
     file_user = sanitize_username(user) if user else "*"
     pattern = os.path.join(data_dir, f"nogon-dead-{file_user}.jsonl")
-    entries = []
     for path in sorted(glob.glob(pattern)):
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            for line_number, line in enumerate(handle, 1):
-                if not line.strip():
+        with open(path, "rb") as handle:
+            for line_number, raw_line in enumerate(handle, 1):
+                raw_line = raw_line.strip()
+                if not raw_line:
                     continue
                 try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
-                    data = {"reason": "invalid_json"}
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError:
+                    data = {
+                        "reason": "invalid_utf8",
+                        "raw": {"base64": base64.b64encode(raw_line).decode("ascii")},
+                    }
+                else:
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        data = {"reason": "invalid_json"}
+                if not isinstance(data, dict):
+                    data = {"reason": "invalid_payload"}
                 entry_reason = data.get("reason")
                 if not entry_reason and data.get("http_code"):
                     entry_reason = f"http_{data['http_code']}"
                 entry_reason = entry_reason or "unknown"
+                if not isinstance(entry_reason, str):
+                    entry_reason = "unknown"
                 if reason and entry_reason != reason:
                     continue
                 payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-                entries.append({
+                yield {
                     "file": os.path.basename(path),
                     "line": line_number,
                     "failed_at": data.get("failed_at"),
                     "reason": entry_reason,
                     "http_code": data.get("http_code"),
                     "url": safe_url(payload.get("url")),
-                })
-    return entries
+                }
+
+
+def read_entries(data_dir, user=None, reason=None):
+    """Compatibilité pour les appels PHP/Python qui attendent une liste."""
+    return list(iter_entries(data_dir, user, reason))
 
 
 def main():
@@ -73,22 +90,29 @@ def main():
     parser.add_argument("--json", action="store_true", help="Sortir les entrées en JSON")
     parser.add_argument("--limit", type=int, default=20, help="Nombre maximal d’entrées affichées")
     args = parser.parse_args()
+    limit = max(0, args.limit)
 
+    counts = Counter()
+    entries = []
+    total = 0
     try:
-        entries = read_entries(args.data_dir, args.user, args.reason)
+        for entry in iter_entries(args.data_dir, args.user, args.reason):
+            total += 1
+            counts[entry["reason"]] += 1
+            if len(entries) < limit:
+                entries.append(entry)
     except OSError as exc:
         print(f"Lecture impossible : {exc}", file=sys.stderr)
         return 1
 
     if args.json:
-        print(json.dumps(entries[:max(0, args.limit)], ensure_ascii=False, indent=2))
+        print(json.dumps(entries, ensure_ascii=False, indent=2))
         return 0
 
-    counts = Counter(entry["reason"] for entry in entries)
-    print(f"Dead-letters : {len(entries)} entrée(s)")
+    print(f"Dead-letters : {total} entrée(s)")
     for reason, count in sorted(counts.items()):
         print(f"  {reason}: {count}")
-    for entry in entries[:max(0, args.limit)]:
+    for entry in entries:
         print(
             f"  {entry['file']}:{entry['line']} | {entry['reason']} | "
             f"HTTP {entry['http_code'] or '-'} | {entry['url']}"

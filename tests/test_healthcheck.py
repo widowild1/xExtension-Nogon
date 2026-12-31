@@ -33,7 +33,7 @@ class HealthcheckTests(unittest.TestCase):
 
             self.write_executable(
                 fake_bin / "php",
-                "#!/usr/bin/env bash\nprintf 'test-token'\n",
+                "#!/usr/bin/env bash\nprintf '%s' '{\"api_url\":\"http://nogon.test\",\"endpoint_path\":\"/api/add\",\"api_token\":\"test-token\",\"api_origin\":\"http://nogon.test\"}'\n",
             )
             self.write_executable(
                 fake_bin / "systemctl",
@@ -132,6 +132,15 @@ fi
             batch_curl_error=True,
         )
         self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_error_json_is_not_a_healthy_response(self):
+        result = self.run_healthcheck(
+            'HTTP/1.1 400 Bad Request\n\n{"error":"empty batch"}',
+            stats_response='{"error":"unauthorized"}',
+            search_response='{"error":"unauthorized"}',
+        )
+        self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("API de recherche indisponible", result.stdout)
 
 
 if __name__ == "__main__":

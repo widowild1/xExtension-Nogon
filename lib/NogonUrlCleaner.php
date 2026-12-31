@@ -61,6 +61,33 @@ final class NogonUrlCleaner {
         return false;
     }
 
+    public static function isPublicIp(string $ip): bool {
+        $ip = trim($ip, '[]');
+        if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+            return false;
+        }
+
+        // Contrôler explicitement les adresses IPv4 mappées en IPv6.
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            $packed = @inet_pton($ip);
+            $mappedPrefix = str_repeat("\x00", 10) . "\xff\xff";
+            if ($packed !== false && strlen($packed) === 16 && substr($packed, 0, 12) === $mappedPrefix) {
+                $ipv4 = @inet_ntop(substr($packed, 12, 4));
+                return $ipv4 !== false && filter_var(
+                    $ipv4,
+                    FILTER_VALIDATE_IP,
+                    FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+                ) !== false;
+            }
+        }
+
+        return filter_var(
+            $ip,
+            FILTER_VALIDATE_IP,
+            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+        ) !== false;
+    }
+
     public static function isValidHttpUrl(string $url): bool {
         $url = trim($url);
         if ($url === '' || preg_match('/[\x00-\x20\x7F]/', $url)) {
@@ -73,14 +100,16 @@ final class NogonUrlCleaner {
             return false;
         }
         $host = trim((string)$parts['host'], '[]');
-        if ($host === '' || str_contains($host, '%') || preg_match('/[\s\\\\\/@?#]/', $host)) {
+        if ($host === '' || str_contains($host, '%') || preg_match('/\s/', $host)
+            || str_contains($host, chr(92)) || str_contains($host, '/') || str_contains($host, '@')
+            || str_contains($host, '?') || str_contains($host, '#')) {
             return false;
         }
         if (isset($parts['port']) && ($parts['port'] < 1 || $parts['port'] > 65535)) {
             return false;
         }
         if (filter_var($host, FILTER_VALIDATE_IP)) {
-            return true;
+            return self::isPublicIp($host);
         }
         if (function_exists('idn_to_ascii')) {
             $asciiHost = idn_to_ascii($host);
@@ -104,10 +133,67 @@ final class NogonUrlCleaner {
         return true;
     }
 
+    /**
+     * Valide la destination d'un article, y compris les réponses DNS.
+     * Le filtrage réseau de sortie reste indispensable pour les rebinding DNS.
+     */
+    public static function isSafeHttpUrl(string $url): ?bool {
+        if (!self::isValidHttpUrl($url)) {
+            return false;
+        }
+        $parts = parse_url($url);
+        $host = trim(strtolower((string)$parts['host']), '[]');
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            return true;
+        }
+        $host = rtrim($host, '.');
+        if ($host === 'localhost' || str_ends_with($host, '.local')
+            || str_ends_with($host, '.lan') || str_ends_with($host, '.internal')) {
+            return false;
+        }
+        if (function_exists('idn_to_ascii')) {
+            $asciiHost = idn_to_ascii($host);
+            if ($asciiHost === false) {
+                return false;
+            }
+            $host = $asciiHost;
+        }
+
+        $ips = [];
+        $records = @dns_get_record($host, DNS_A | DNS_AAAA);
+        if (is_array($records)) {
+            foreach ($records as $record) {
+                if (isset($record['ip'])) {
+                    $ips[] = $record['ip'];
+                } elseif (isset($record['ipv6'])) {
+                    $ips[] = $record['ipv6'];
+                }
+            }
+        }
+        if ($ips === []) {
+            $ipv4Records = @gethostbynamel($host);
+            if (is_array($ipv4Records)) {
+                $ips = $ipv4Records;
+            }
+        }
+        if ($ips === []) {
+            return null;
+        }
+        foreach ($ips as $ip) {
+            if (!self::isPublicIp($ip)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public function cleanUrl(string $url, int $depth = 0): string {
         $parts = parse_url($url);
         if ($parts === false || !isset($parts['scheme'], $parts['host']) || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)) {
             return $url;
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return '';
         }
 
         $host = strtolower($parts['host']);
@@ -147,9 +233,6 @@ final class NogonUrlCleaner {
         }
 
         $clean = $parts['scheme'] . '://';
-        if (isset($parts['user'])) {
-            $clean .= $parts['user'] . (isset($parts['pass']) ? ':' . $parts['pass'] : '') . '@';
-        }
         $clean .= $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '') . $path;
         if ($query !== '') {
             $clean .= '?' . $query;

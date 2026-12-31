@@ -8,7 +8,7 @@
 - `label` et `metadata` ;
 - éventuellement `html` lorsque FlareSolverr a fourni le contenu.
 
-Une réponse 2xx confirme l’envoi unitaire. Le code 409 est traité comme « déjà présent ».
+Une réponse 2xx confirme l’envoi unitaire. Le code 409 est archivé dans la dead-letter avec `reason: "conflict"` afin de ne pas perdre une éventuelle version différente du même article.
 
 ## Envoi par lot
 
@@ -29,9 +29,10 @@ Une réponse 2xx vide, invalide, incomplète ou ambiguë est conservée pour **r
 ## Codes et retries
 
 - **2xx** : envoyé ;
-- **409** : conflit/déjà présent ;
-- **400, 404, 410, 422** : dead-letter ;
-- **401, 403** : arrêt du traitement et conservation des articles pour retry après correction du token ;
+- **409** : conflit/déjà présent, archivé dans la dead-letter ;
+- **400, 404, 405, 410, 413, 415, 422** : dead-letter ;
+- **401, 403** : arrêt du traitement du compte et conservation des articles pour retry après correction du token ;
+- **3xx** : retry, sans suivre la redirection avec les identifiants ;
 - autres erreurs réseau ou HTTP : retry avec pause de récupération.
 
 ## Format de la file
@@ -54,7 +55,7 @@ Chaque ligne JSONL contient :
 
 Les fichiers `.lock` et `.consume.lock` doivent rester présents : les supprimer peut permettre deux consommateurs sur des inodes différents. La rotation utilise un renommage atomique et ne copie pas puis ne supprime pas la source.
 
-Les noms de fichiers utilisent `sanitizeUsername()`. Un suffixe `~<hash>` est ajouté lorsque le nom FreshRSS contient des caractères non autorisés, afin d’éviter les collisions. Le nom FreshRSS réel reste utilisé pour lire `users/<nom>/config.php`.
+Les noms de fichiers utilisent `sanitizeUsername()`. Un suffixe `~<hash>` est ajouté lorsque le nom FreshRSS contient des caractères non autorisés, afin d’éviter les collisions. Le nom FreshRSS réel reste utilisé pour lire `users/<nom>/config.php`. Les anciens noms legacy ne sont pas renommés automatiquement : une migration manuelle doit vérifier le propriétaire de chaque fichier.
 
 ## Dead-letters
 

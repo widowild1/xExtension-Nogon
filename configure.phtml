@@ -19,10 +19,7 @@ $eta = isset($drainData['eta_min']) ? (float)$drainData['eta_min'] : 0.0;
 // Vérification des permissions exécutables (+x) sur les scripts
 $scriptsToVerify = [
     '/usr/local/bin/drain_nogon_queue.py',
-    '/usr/local/bin/nogon-status',
     __DIR__ . '/bin/drain_nogon_queue.py',
-    __DIR__ . '/bin/nogon-status',
-    __DIR__ . '/bin/nogon-eta',
 ];
 $missingScripts = [];
 $nonExecutableScripts = [];

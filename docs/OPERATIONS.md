@@ -28,6 +28,8 @@ Vérifier les permissions de `/usr/local/bin/drain_nogon_queue.py`, des scripts 
 
 Au démarrage, un fichier `.processing.tmp` orphelin est restauré si `.processing` est absent. Si les deux fichiers existent, le worker s'arrête sans les écraser : conserver ces fichiers et effectuer une récupération manuelle après sauvegarde.
 
+Les anciens fichiers `nogon-queue-<legacy>.jsonl` ne sont plus renommés automatiquement. Pour les migrer, identifier d'abord le propriétaire réel de chaque fichier, le mettre en quarantaine, puis effectuer une migration explicite après sauvegarde. Ne jamais fusionner deux files dont l'assainissage legacy est identique.
+
 ## Supervision
 
 ```bash
@@ -59,8 +61,8 @@ Il ne doit jamais être exécuté contre une instance de production sans autoris
 
 Le fichier `deploy/freshrss/nogon-egress-proxy.env` fournit un exemple de configuration `HTTP_PROXY`, `HTTPS_PROXY` et `NO_PROXY`. Il ne déploie pas le proxy : celui-ci doit être installé et configuré séparément avec une allowlist et un blocage des réseaux privés/réservés.
 
-Appliquer ces variables à l’environnement du service qui effectue les requêtes sortantes (FlareSolverr/Nogon), pas seulement au worker de file. Conserver `127.0.0.1`, `localhost` et `::1` dans `NO_PROXY` pour les services locaux, et ne jamais utiliser `NO_PROXY=*`.
+Copier la configuration dans `/etc/freshrss/nogon-egress-proxy.env` avec des permissions restrictives. Le service `nogon-drain.service` charge ce fichier en option (`EnvironmentFile=-...`) et utilise `UMask=0077`. Appliquer également ces variables à l’environnement du service qui effectue les requêtes sortantes (FlareSolverr/Nogon), pas seulement au worker de file. Conserver `127.0.0.1`, `localhost` et `::1` dans `NO_PROXY` pour les services locaux, et ne jamais utiliser `NO_PROXY=*`.
 
-La validation DNS et l’URL finale réduisent les risques SSRF, mais ne remplacent pas ce contrôle réseau. Après configuration, vérifier depuis le service que les destinations autorisées passent par le proxy et que les réseaux privés sont refusés.
+La validation DNS, la pré-vérification de chaque redirection et l’URL finale réduisent les risques SSRF, mais ne remplacent pas ce contrôle réseau (notamment contre le rebinding DNS). Après configuration, vérifier depuis le service que les destinations autorisées passent par le proxy et que les réseaux privés sont refusés.
 
-Les tokens et les URLs sensibles ne doivent pas être journalisés. Les fichiers de configuration, files et dead-letters doivent rester lisibles uniquement par le compte de service FreshRSS.
+Les tokens et les URLs sensibles ne doivent pas être journalisés. Les fichiers de configuration, files, dead-letters, statuts et logs doivent rester lisibles uniquement par le compte de service FreshRSS (`0600` ou `0660` maximum, idéalement `0600`).

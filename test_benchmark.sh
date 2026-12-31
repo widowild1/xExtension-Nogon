@@ -96,6 +96,8 @@ if [[ -d "bin" ]]; then
         if [[ "${shebang}" == *"python"* ]]; then
             if [[ -x "${script}" ]]; then
                 log_pass "Script Python exécutable : ${script}"
+            elif [[ "${script}" == "bin/drain_nogon_queue.py" ]]; then
+                log_fail "Worker Python non exécutable : ${script}"
             else
                 log_pass "Script Python invoqué avec python3 : ${script}"
             fi

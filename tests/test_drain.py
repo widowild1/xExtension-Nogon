@@ -16,6 +16,12 @@ SPEC.loader.exec_module(nogon)
 
 
 class DrainTests(unittest.TestCase):
+    def setUp(self):
+        self.safe_url_patcher = patch.object(nogon, "is_safe_http_url", return_value=True)
+        self.safe_url_patcher.start()
+        self.addCleanup(self.safe_url_patcher.stop)
+        nogon.stop_event.clear()
+
     def test_empty_batch_response_is_retry(self):
         with patch.object(nogon, "post_json", return_value=(200, "")):
             result = nogon.send_batch_to_nogon(
@@ -70,7 +76,7 @@ class DrainTests(unittest.TestCase):
         valid_urls = [
             "https://démo.example/article",
             "https://example.com:8443/article?utm_source=test",
-            "http://[2001:db8::1]/article",
+            "http://[2001:4860:4860::8888]/article",
         ]
         for url in valid_urls:
             with self.subTest(url=url):

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import os
 import sys
 import re
@@ -11,6 +12,7 @@ import hashlib
 import ipaddress
 import signal
 import ssl
+import socket
 import subprocess
 import urllib.request
 import urllib.error
@@ -26,11 +28,32 @@ REQUEST_DELAY = max(0.0, float(os.getenv("NOGON_DELAY", "0.5")))
 USE_BATCH = os.getenv("NOGON_USE_BATCH", "1").strip().lower() not in ("0", "false", "no")
 BACKOFF_THRESHOLD = 3
 BACKOFF_SECONDS = 15
-PERMANENT_HTTP_ERRORS = {400, 404, 410, 422}
+PERMANENT_HTTP_ERRORS = {400, 404, 405, 410, 413, 415, 422}
 AUTH_HTTP_ERRORS = {401, 403}
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+USERNAME_RE = re.compile(r"^(?:[0-9A-Za-z_][0-9A-Za-z_.@-]{1,38}|[0-9A-Za-z]|_)$")
 MEDIA_EXTS = (".mp4", ".wmv", ".mkv", ".avi", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".gif", ".zip", ".rar")
 
 stop_event = Event()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Ne jamais suivre une redirection avec les identifiants de l'API."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_no_redirect(req, timeout, ssl_ctx):
+    handlers = [_NoRedirectHandler()]
+    if ssl_ctx is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
+
+def is_valid_username(username):
+    return isinstance(username, str) and USERNAME_RE.fullmatch(username) is not None
 
 
 def handle_sigterm(signum, frame):
@@ -51,11 +74,11 @@ def write_status(data, status_file=None):
     target = status_file or status_file_for()
     tmp = target + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open_secure_file(tmp, "w") as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, target)
         try:
-            os.chmod(target, 0o660)
+            os.chmod(target, 0o600)
         except OSError:
             pass
     except Exception:
@@ -80,6 +103,8 @@ def discover_users(cli_user=None):
     """Retourne les noms FreshRSS réels à traiter, sans confondre les files."""
     target_user = (cli_user or os.getenv("NOGON_USER", "")).strip()
     if target_user:
+        if not is_valid_username(target_user):
+            raise ValueError("Nom d'utilisateur FreshRSS invalide")
         return [target_user]
 
     users_by_file = {}
@@ -145,6 +170,8 @@ def detect_username(queue_files):
 
 
 def resolve_nogon_credentials(username, allow_env=False):
+    if not is_valid_username(username):
+        return "", "", True, ""
     # Les identifiants globaux ne sont utilisables que pour un seul utilisateur
     # explicitement ciblé ; ils ne doivent jamais être appliqués à tout un parc.
     env_url = os.getenv("NOGON_URL", "").strip() if allow_env else ""
@@ -157,6 +184,9 @@ def resolve_nogon_credentials(username, allow_env=False):
     elif env_verify_ssl in ("1", "true", "yes"):
         verify_override = True
 
+    if allow_env and (env_url or env_token) and not (env_url and env_token):
+        # Ne jamais combiner une URL globale avec le token d'un compte.
+        return env_url, env_token, (True if verify_override is None else verify_override), env_origin
     if env_url and env_token:
         return env_url, env_token, (True if verify_override is None else verify_override), env_origin
 
@@ -213,6 +243,10 @@ def build_batch_url(add_url):
 
 def acquire_lock(lock_path, max_wait=60):
     f = open(lock_path, "a+")
+    try:
+        os.chmod(lock_path, 0o600)
+    except OSError:
+        pass
     start = time.time()
     while time.time() - start < max_wait:
         try:
@@ -273,6 +307,21 @@ def recover_interrupted_queue(proc_file, retry_tmp_file):
     os.replace(retry_tmp_file, proc_file)
 
 
+def _is_public_ip(ip):
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_reserved
+        and not ip.is_unspecified
+        and not ip.is_multicast
+    )
+
+
 def is_valid_http_url(url):
     try:
         raw = str(url).strip()
@@ -294,15 +343,15 @@ def is_valid_http_url(url):
         except ValueError:
             return False
         try:
-            ipaddress.ip_address(host)
+            ip = ipaddress.ip_address(host)
         except ValueError:
             pass
         else:
-            return True
+            return _is_public_ip(ip)
         if re.fullmatch(r"[0-9.]+", host):
             return False
         ascii_host = host.encode("idna").decode("ascii")
-        if not re.fullmatch(r"[A-Za-z0-9.-]+", ascii_host):
+        if not re.fullmatch(r"[A-Za-z0-9.-]+$", ascii_host):
             return False
         labels = ascii_host.split(".")
         if len(labels) < 2:
@@ -314,9 +363,81 @@ def is_valid_http_url(url):
     except (ValueError, UnicodeError):
         return False
 
+
+def is_safe_http_url(url):
+    """True si publique, False si interdite, None si DNS indisponible."""
+    if not is_valid_http_url(url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(str(url).strip())
+        host = (parsed.hostname or "").rstrip(".").lower()
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            return True
+        if host == "localhost" or host.endswith((".local", ".lan", ".internal")):
+            return False
+        ascii_host = host.encode("idna").decode("ascii")
+    except (ValueError, UnicodeError):
+        return False
+    try:
+        addresses = socket.getaddrinfo(ascii_host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    if not addresses:
+        return None
+    try:
+        for address in addresses:
+            ip = ipaddress.ip_address(address[4][0].split("%", 1)[0])
+            if not _is_public_ip(ip):
+                return False
+    except (ValueError, IndexError):
+        return None
+    return True
+
+
+def is_safe_redirect_chain(url):
+    """Vérifie chaque redirection avant que FlareSolverr ne la suive."""
+    current = url
+    for _ in range(5):
+        current_safety = is_safe_http_url(current)
+        if current_safety is False:
+            return False
+        if current_safety is None:
+            return None
+        request = urllib.request.Request(current, method="GET")
+        try:
+            with _open_no_redirect(request, 8, None) as response:
+                code = response.getcode()
+                location = response.headers.get("Location")
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            location = exc.headers.get("Location") if exc.headers else None
+            exc.close()
+        except Exception:
+            return None
+        if 300 <= code < 400:
+            if not location:
+                return False
+            current = urllib.parse.urljoin(current, location)
+            continue
+        return True
+    return False
+
+
 def post_json(url, api_token, body_obj, timeout=60, verify_ssl=True, origin=None):
+    if any(ord(char) < 32 or ord(char) == 127 for char in str(url) + str(api_token)):
+        raise ValueError("URL ou token contenant des caractères de contrôle")
     parsed_u = urllib.parse.urlsplit(url)
-    origin = origin or (f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else "")
+    host = parsed_u.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    default_origin = f"{parsed_u.scheme}://{host}" if parsed_u.scheme and host else ""
+    if parsed_u.port:
+        default_origin += f":{parsed_u.port}"
+    origin = origin or default_origin
     headers = {
         "Content-Type": "application/json; charset=UTF-8",
         "Accept": "application/json",
@@ -327,8 +448,11 @@ def post_json(url, api_token, body_obj, timeout=60, verify_ssl=True, origin=None
     data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     ssl_ctx = None if verify_ssl else ssl._create_unverified_context()
-    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+    with _open_no_redirect(req, timeout, ssl_ctx) as resp:
+        raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw_bytes) > MAX_RESPONSE_BYTES:
+            raise ValueError("Réponse Nogon trop volumineuse")
+        raw = raw_bytes.decode("utf-8", errors="replace")
         return resp.getcode(), raw
 
 
@@ -352,9 +476,14 @@ def error_message(raw):
 
 def http_error_message(exc):
     try:
-        raw = exc.read()
+        raw = exc.read(MAX_RESPONSE_BYTES + 1)
     except Exception:
         return ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", errors="replace")
     return error_message(raw)
@@ -432,7 +561,7 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
                 detail = sanitize_error_message(item_res.get("error") or item_res.get("message") or "")
                 if 200 <= item_code < 300 and not err_msg:
                     outcomes.append(("sent", item_code, p, ""))
-                elif item_code == 409 or "exist" in err_msg or "duplicate" in err_msg or "conflict" in err_msg:
+                elif item_code == 409:
                     outcomes.append(("conflict", 409, p, detail))
                 elif item_code in AUTH_HTTP_ERRORS:
                     outcomes.append(("auth", item_code, p, detail))
@@ -449,7 +578,7 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
         detail = http_error_message(e)
         if e.code in AUTH_HTTP_ERRORS:
             return [("auth", e.code, p, detail) for p in payloads]
-        if e.code in (400, 404, 405, 413, 422):
+        if e.code in (400, 404, 405, 413, 415, 422):
             return [
                 (out, c, p, error)
                 for p in payloads
@@ -460,7 +589,7 @@ def send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=True
         return [("retry", 0, p, "") for p in payloads]
 
 
-def iter_stream_batches(queue_files, max_items, max_bytes, skipped_items=None):
+def iter_stream_batches(queue_files, max_items, max_bytes, skipped_items=None, preserve_envelope=False):
     """Lit le JSONL sans charger les articles en mémoire.
 
     Les éléments non envoyables sont signalés dans ``skipped_items`` afin d'être
@@ -482,10 +611,15 @@ def iter_stream_batches(queue_files, max_items, max_bytes, skipped_items=None):
     for qf in queue_files:
         if not os.path.isfile(qf):
             continue
-        with open(qf, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
+        with open(qf, "rb") as f:
+            for raw_line in f:
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError:
+                    skip("invalid_utf8", None, {"base64": base64.b64encode(raw_line).decode("ascii")})
                     continue
                 try:
                     item = json.loads(line)
@@ -508,33 +642,125 @@ def iter_stream_batches(queue_files, max_items, max_bytes, skipped_items=None):
                     skip("media_excluded", item, line)
                     continue
 
-                p_bytes = len(line.encode("utf-8", errors="ignore")) + 16
+                p_bytes = len(raw_line) + 16
                 if cur_chunk and (len(cur_chunk) >= max_items or cur_bytes + p_bytes > max_bytes):
                     yield cur_chunk
                     cur_chunk = []
                     cur_bytes = 32
 
-                cur_chunk.append(payload)
+                cur_chunk.append(item if preserve_envelope else payload)
                 cur_bytes += p_bytes
 
     if cur_chunk:
         yield cur_chunk
 
 
-def migrate_legacy_queue(base_queue_file, legacy_base_file, write_lock_file):
-    """Migre les anciens noms de files par renommage, jamais par suppression."""
-    if base_queue_file == legacy_base_file:
-        return
-    lock_fd = acquire_lock(write_lock_file, max_wait=15)
+def open_secure_file(path, mode):
+    flags = os.O_WRONLY | os.O_CREAT
+    if mode == "w":
+        flags |= os.O_TRUNC
+    elif mode == "a":
+        flags |= os.O_APPEND
+    fd = os.open(path, flags, 0o600)
     try:
-        for suffix in ("", ".in", ".processing"):
-            source = legacy_base_file + suffix
-            target = base_queue_file + suffix
-            if os.path.exists(source) and not os.path.exists(target):
-                os.replace(source, target)
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        lock_fd.close()
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return os.fdopen(fd, mode, encoding="utf-8")
+
+
+def fsync_directory(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def resolve_flare_settings(username):
+    if not is_valid_username(username):
+        return False, "", 60
+    php_code = """
+    $user = $argv[1] ?? '_';
+    $dataDir = $argv[2] ?? '/opt/freshrss/data';
+    $path = $dataDir . '/users/' . $user . '/config.php';
+    $c = is_file($path) ? @include $path : [];
+    $ext = is_array($c) ? ($c['extensions']['Nogon'] ?? $c['extensions']['xExtension-Nogon'] ?? []) : [];
+    echo json_encode([
+        'enabled' => !empty($ext['flaresolverr_enabled']),
+        'url' => (string)($ext['flaresolverr_url'] ?? ''),
+        'timeout' => max(10, min(300, (int)($ext['flaresolverr_timeout'] ?? 60))),
+    ]);
+    """
+    try:
+        out = subprocess.check_output(
+            ["php", "-r", php_code, "--", username, DATA_DIR],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        data = json.loads(out)
+        return bool(data.get("enabled")), str(data.get("url", "")), int(data.get("timeout", 60))
+    except Exception:
+        return False, "", 60
+
+
+def fetch_html_with_flare(url, flare_url, timeout):
+    url_safety = is_safe_http_url(url)
+    if url_safety is False:
+        return None, "invalid_url"
+    if url_safety is None:
+        return None, "dns_retry"
+    redirect_safety = is_safe_redirect_chain(url)
+    if redirect_safety is False:
+        return None, "invalid_url"
+    if redirect_safety is None:
+        return None, "flare_down"
+    try:
+        parts = urllib.parse.urlsplit(flare_url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return None, "invalid_flare_url"
+        if parts.username is not None or parts.password is not None:
+            return None, "invalid_flare_url"
+        body = json.dumps({
+            "cmd": "request.get",
+            "url": url,
+            "maxTimeout": max(10, min(300, int(timeout))) * 1000,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            flare_url.rstrip("/") + "/v1",
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with _open_no_redirect(req, int(timeout) + 15, None) as resp:
+            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                return None, "response_too_large"
+            if not 200 <= resp.getcode() < 300:
+                return None, f"http_{resp.getcode()}"
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("status") != "ok":
+            return None, "flare_error"
+        solution = data.get("solution")
+        if not isinstance(solution, dict):
+            return None, "flare_error"
+        html = solution.get("response")
+        if not isinstance(html, str) or not html.strip():
+            return None, "empty_html"
+        if len(html.encode("utf-8")) > 4 * 1024 * 1024:
+            return None, "html_too_large"
+        final_url = str(solution.get("url") or url)
+        final_safety = is_safe_http_url(final_url)
+        if final_safety is False:
+            return None, "invalid_final_url"
+        if final_safety is None:
+            return None, "dns_retry"
+        return html, ""
+    except Exception as exc:
+        return None, sanitize_error_message(str(exc)) or "request_failed"
 
 
 def drain_user(username, allow_env=False):
@@ -560,6 +786,7 @@ def drain_user(username, allow_env=False):
     print(f"[*] Utilisateur={username} | Mode streaming | Cible : {mode_str} | workers={WORKERS}, delay={REQUEST_DELAY}s, verify_ssl={verify_ssl}")
     print(f"[*] Verrou consommateur : {consume_lock_file}")
     consume_lock_fd = acquire_lock(consume_lock_file, max_wait=60)
+    auth_event = Event()
 
     try:
         try:
@@ -576,8 +803,6 @@ def drain_user(username, allow_env=False):
             }, status_file)
             return False
 
-        legacy_base_file = os.path.join(DATA_DIR, f"nogon-queue-{legacy_sanitize_username(username)}.jsonl")
-        migrate_legacy_queue(base_queue_file, legacy_base_file, write_lock_file)
         rotate_incoming_to_processing(base_queue_file, write_lock_file, in_file, proc_file)
 
         if not os.path.isfile(proc_file):
@@ -615,91 +840,174 @@ def drain_user(username, allow_env=False):
             "processed": 0, "remaining": 0, "consecutive_errors": 0,
         }
         stats_lock = Lock()
+        retry_fh = open_secure_file(retry_tmp_file, "w")
+        dead_fh = open_secure_file(dead_letter_file, "a")
+        flare_settings = None
 
-        retry_fh = open(retry_tmp_file, "w", encoding="utf-8")
-        dead_fh = open(dead_letter_file, "a", encoding="utf-8")
+        def get_flare_settings():
+            nonlocal flare_settings
+            if flare_settings is None:
+                flare_settings = resolve_flare_settings(username)
+            return flare_settings
 
-        def write_retry(payloads):
+        def write_retry(items):
             now_ts = int(time.time())
-            for rp in payloads:
-                retry_fh.write(json.dumps({"queued_at": now_ts, "fetch": False, "payload": rp}, ensure_ascii=False) + "\n")
+            for item in items:
+                item.setdefault("queued_at", now_ts)
+                retry_fh.write(json.dumps(item, ensure_ascii=False) + "\n")
                 stats["remaining"] += 1
             retry_fh.flush()
 
+        def write_dead(reason, payload, code=0, error="", raw=None):
+            entry = {
+                "failed_at": int(time.time()),
+                "reason": reason,
+                "payload": payload,
+            }
+            if code:
+                entry["http_code"] = code
+            if error:
+                entry["error"] = error
+            if raw is not None:
+                entry["raw"] = raw
+            dead_fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            dead_fh.flush()
+
+        def refresh_status():
+            completed = stats["sent"] + stats["dead"]
+            elapsed = time.time() - start_time
+            rate = completed / elapsed if elapsed > 0 else 0
+            pct = round(min(100.0, (completed / total) * 100), 1) if total else 100.0
+            eta = round(((total - completed) / rate) / 60, 1) if rate > 0 and total > completed else 0.0
+            write_status({
+                "running": True, "processed": stats["processed"], "total": total, "pct": pct,
+                "sent": stats["sent"], "conflict": stats["conflict"],
+                "failed": stats["failed"], "dead": stats["dead"],
+                "remaining": max(0, total - completed),
+                "rate": round(rate, 1), "eta_min": eta,
+            }, status_file)
+            print(
+                f"\r[{pct}%] {completed}/{total} | +{stats['sent']} ok | {stats['conflict']} conflits | "
+                f"{stats['failed']} retry | {stats['dead']} archivés | {rate:.1f} art/s",
+                end="",
+            )
+            sys.stdout.flush()
+
+        def prepare_item(item):
+            payload = item["payload"]
+            url_safety = is_safe_http_url(payload["url"])
+            if url_safety is False:
+                return None, ("dead", "invalid_url", "destination_interdite")
+            if url_safety is None:
+                return None, ("retry", "dns_retry", "resolution_DNS_indisponible")
+            if not item.get("fetch"):
+                return payload, None
+            enabled, flare_url, timeout = get_flare_settings()
+            if not enabled or not flare_url:
+                item["fetch"] = False
+                return payload, None
+            html, error = fetch_html_with_flare(payload["url"], flare_url, timeout)
+            if html is not None:
+                prepared = dict(payload)
+                prepared["html"] = html
+                prepared.pop("text", None)
+                item["payload"] = prepared
+                item["fetch"] = False
+                return prepared, None
+            if error in ("invalid_url", "invalid_final_url"):
+                return None, ("dead", "invalid_url", error)
+            attempts = int(item.get("fetch_attempts", 0) or 0) + 1
+            item["fetch_attempts"] = attempts
+            if error in ("dns_retry", "flare_down") or attempts < 3:
+                # Ne jamais envoyer l'URL d'origine sans validation des redirections.
+                return None, ("retry", "fetch_failed", error)
+            return None, ("dead", "fetch_failed", error)
+
+        should_backoff = False
+
+        def handle_result(item, payload, outcome, code, error):
+            nonlocal should_backoff
+            stats["processed"] += 1
+            if outcome == "sent":
+                stats["sent"] += 1
+                stats["consecutive_errors"] = 0
+            elif outcome == "conflict":
+                stats["conflict"] += 1
+                stats["dead"] += 1
+                stats["consecutive_errors"] = 0
+                write_dead("conflict", item["payload"], code, error)
+            elif outcome == "auth":
+                stats["auth"] += 1
+                write_retry([item])
+                auth_event.set()
+            elif outcome == "dead":
+                stats["dead"] += 1
+                stats["consecutive_errors"] = 0
+                write_dead(f"http_{code}", item["payload"], code, error)
+            else:
+                stats["failed"] += 1
+                stats["consecutive_errors"] += 1
+                write_retry([item])
+                if stats["consecutive_errors"] >= BACKOFF_THRESHOLD:
+                    stats["consecutive_errors"] = 0
+                    should_backoff = True
+
         def worker(batch):
-            if stop_event.is_set():
+            nonlocal should_backoff
+            if stop_event.is_set() or auth_event.is_set():
                 with stats_lock:
                     write_retry(batch)
                 return
 
-            if USE_BATCH and len(batch) > 1:
-                results = send_batch_to_nogon(batch_url, add_url, api_token, batch, verify_ssl=verify_ssl, origin=api_origin)
+            prepared = []
+            prep_results = []
+            for item in batch:
+                try:
+                    payload, prep_error = prepare_item(item)
+                except Exception as exc:
+                    payload, prep_error = None, ("retry", "fetch_failed", sanitize_error_message(str(exc)))
+                if prep_error is None:
+                    prepared.append((item, payload))
+                else:
+                    prep_results.append((item, prep_error))
+
+            with stats_lock:
+                for item, (kind, reason, error) in prep_results:
+                    stats["processed"] += 1
+                    if kind == "dead":
+                        stats["dead"] += 1
+                        write_dead(reason, item.get("payload"), error=error)
+                    else:
+                        stats["failed"] += 1
+                        write_retry([item])
+                refresh_status()
+
+            if not prepared:
+                return
+            payloads = [payload for _, payload in prepared]
+            if USE_BATCH and len(payloads) > 1:
+                results = send_batch_to_nogon(batch_url, add_url, api_token, payloads, verify_ssl=verify_ssl, origin=api_origin)
             else:
                 results = [
                     (out, c, p, error)
-                    for p in batch
+                    for p in payloads
                     for out, c, error in [send_single_to_nogon(add_url, api_token, p, verify_ssl=verify_ssl, origin=api_origin)]
                 ]
 
-            should_backoff = False
-
+            item_by_payload = {id(payload): item for item, payload in prepared}
             with stats_lock:
                 for outcome, code, payload, error in results:
-                    stats["processed"] += 1
-                    if outcome == "sent":
-                        stats["sent"] += 1
-                        stats["consecutive_errors"] = 0
-                    elif outcome == "conflict":
-                        stats["conflict"] += 1
-                        stats["consecutive_errors"] = 0
-                    elif outcome == "auth":
-                        stats["auth"] += 1
-                        write_retry([payload])
-                        stop_event.set()
-                    elif outcome == "dead":
-                        stats["dead"] += 1
-                        stats["consecutive_errors"] = 0
-                        dead_fh.write(json.dumps({
-                            "failed_at": int(time.time()),
-                            "reason": f"http_{code}",
-                            "http_code": code,
-                            "error": error,
-                            "payload": payload,
-                        }, ensure_ascii=False) + "\n")
-                        dead_fh.flush()
-                    else:
-                        stats["failed"] += 1
-                        stats["consecutive_errors"] += 1
-                        write_retry([payload])
-                        if stats["consecutive_errors"] >= BACKOFF_THRESHOLD:
-                            stats["consecutive_errors"] = 0
-                            should_backoff = True
+                    item = item_by_payload.get(id(payload))
+                    if item is not None:
+                        handle_result(item, payload, outcome, code, error)
+                refresh_status()
 
-                p = stats["processed"]
-                elapsed = time.time() - start_time
-                rate = p / elapsed if elapsed > 0 else 0
-                pct = round(min(100.0, (p / total) * 100), 1)
-                eta = round(((total - p) / rate) / 60, 1) if rate > 0 and total > p else 0.0
-                write_status({
-                    "running": True, "processed": p, "total": total, "pct": pct,
-                    "sent": stats["sent"], "conflict": stats["conflict"],
-                    "failed": stats["failed"], "dead": stats["dead"],
-                    "rate": round(rate, 1), "eta_min": eta,
-                }, status_file)
-                print(
-                    f"\r[{pct}%] {p}/{total} | +{stats['sent']} ok | {stats['conflict']} vus | "
-                    f"{stats['failed']} retry | {stats['dead']} morts | {rate:.1f} art/s",
-                    end="",
-                )
-                sys.stdout.flush()
-
-            if should_backoff and not stop_event.is_set():
+            if should_backoff and not stop_event.is_set() and not auth_event.is_set():
                 print(f"\n[!] Nogon saturé/injoignable : pause de récupération ({BACKOFF_SECONDS}s)...")
                 stop_event.wait(BACKOFF_SECONDS)
-            elif REQUEST_DELAY > 0 and not stop_event.is_set():
+            elif REQUEST_DELAY > 0 and not stop_event.is_set() and not auth_event.is_set():
                 stop_event.wait(REQUEST_DELAY)
 
-        # Backpressure : au maximum WORKERS lots en vol simultanément en mémoire
         max_in_flight = max(1, WORKERS * 2)
         in_flight = set()
         skipped_items = []
@@ -708,12 +1016,13 @@ def drain_user(username, allow_env=False):
             BATCH_SIZE if USE_BATCH else 1,
             MAX_BATCH_BYTES,
             skipped_items,
+            preserve_envelope=True,
         )
 
         try:
             with ThreadPoolExecutor(max_workers=WORKERS) as executor:
                 for batch in batch_iter:
-                    if stop_event.is_set():
+                    if stop_event.is_set() or auth_event.is_set():
                         with stats_lock:
                             write_retry(batch)
                         continue
@@ -731,20 +1040,21 @@ def drain_user(username, allow_env=False):
                         fut.result()
 
             for skipped in skipped_items:
-                dead_fh.write(json.dumps({
-                    "failed_at": int(time.time()),
-                    "reason": skipped["reason"],
-                    "payload": skipped["payload"],
-                    "raw": skipped["raw"],
-                }, ensure_ascii=False) + "\n")
+                write_dead(
+                    skipped["reason"],
+                    skipped["payload"],
+                    raw=skipped["raw"],
+                )
                 stats["processed"] += 1
                 stats["dead"] += 1
             dead_fh.flush()
+            os.fsync(dead_fh.fileno())
+            retry_fh.flush()
+            os.fsync(retry_fh.fileno())
         finally:
             retry_fh.close()
             dead_fh.close()
 
-        # Remplacement atomique de .processing uniquement (jamais de suppression de .jsonl)
         if os.path.isfile(retry_tmp_file) and os.path.getsize(retry_tmp_file) > 0:
             os.replace(retry_tmp_file, proc_file)
         else:
@@ -753,36 +1063,41 @@ def drain_user(username, allow_env=False):
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+        fsync_directory(DATA_DIR)
 
+        completed = stats["sent"] + stats["dead"]
         if stats["auth"]:
             summary = f"Erreur d'authentification Nogon : {stats['remaining']} article(s) conservés en file."
         elif stop_event.is_set():
             summary = f"Interrompu : {stats['sent']} indexés, {stats['remaining']} conservés en file."
         else:
             summary = (
-                f"Terminé : {stats['sent']} indexés, {stats['conflict']} déjà présents, "
+                f"Terminé : {stats['sent']} indexés, {stats['conflict']} conflits archivés, "
                 f"{stats['failed']} à retenter, {stats['dead']} archivés en dead-letter."
             )
 
-        pct_final = round(min(100.0, (stats["processed"] / total) * 100), 1) if total > 0 else 100.0
+        pct_final = round(min(100.0, (completed / total) * 100), 1) if total else 100.0
         write_status({
             "running": False, "processed": stats["processed"], "total": total, "pct": pct_final,
             "sent": stats["sent"], "conflict": stats["conflict"],
             "failed": stats["failed"], "dead": stats["dead"],
+            "remaining": max(0, total - completed),
             "message": summary,
         }, status_file)
         print(f"\n[+] {summary}")
-        return True
+        return not stats["auth"] and not stop_event.is_set()
 
     finally:
         fcntl.flock(consume_lock_fd, fcntl.LOCK_UN)
         consume_lock_fd.close()
 
-
 def main():
     parser = argparse.ArgumentParser(description="Dépilage streaming de la file Nogon")
     parser.add_argument("--user", default=None, help="Nom d'utilisateur FreshRSS cible")
-    args, _ = parser.parse_known_args()
+    args = parser.parse_args()
+    target_user = (args.user or os.getenv("NOGON_USER", "")).strip()
+    if target_user and not is_valid_username(target_user):
+        parser.error("nom d'utilisateur FreshRSS invalide")
 
     users = discover_users(args.user)
     if not users:
@@ -793,7 +1108,7 @@ def main():
     all_ok = True
     # Les variables d'environnement ne sont acceptées que si un seul compte est
     # concerné. Avec plusieurs files, chaque compte utilise sa configuration.
-    allow_env = len(users) == 1
+    allow_env = bool(target_user) and len(users) == 1
     for username in users:
         if stop_event.is_set():
             break

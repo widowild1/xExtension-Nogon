@@ -244,6 +244,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
             'eta_min' => 0.0,
             'message' => _t('ext.nogon.drain_init'),
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        @chmod($statusFile, 0600);
 
         $envVars = sprintf(
             'FRESHRSS_DATA=%s NOGON_USER=%s',
@@ -253,7 +254,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
 
         $logFile = escapeshellarg($ext->drainLogPath());
         $userArg = escapeshellarg($user);
-        $cmd = "{$envVars} /usr/bin/nohup /usr/bin/python3 -u /usr/local/bin/drain_nogon_queue.py --user {$userArg} </dev/null > {$logFile} 2>&1 &";
+        $cmd = "umask 077; {$envVars} /usr/bin/nohup /usr/bin/python3 -u /usr/local/bin/drain_nogon_queue.py --user {$userArg} </dev/null > {$logFile} 2>&1 &";
         exec($cmd);
         usleep(400000);
 
@@ -278,6 +279,7 @@ final class FreshExtension_nogon_Controller extends Minz_ActionController {
                 $data['running'] = false;
                 $data['message'] = _t('ext.nogon.drain_stopped_msg');
                 @file_put_contents($statusFile, json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+                @chmod($statusFile, 0600);
             }
         }
 

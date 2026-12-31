@@ -6,5 +6,5 @@
     delaycompress
     missingok
     notifempty
-    copytruncate
+    create 0600 www-data www-data
 }

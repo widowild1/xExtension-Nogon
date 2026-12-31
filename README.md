@@ -39,14 +39,16 @@ Les fichiers sont placés dans le répertoire de données FreshRSS :
 - `.consume.lock` : verrou des consommateurs ;
 - `nogon-dead-<utilisateur>.jsonl` : articles refusés ou illisibles, conservés pour analyse.
 
-Une réponse de lot ambiguë n’est jamais considérée comme un succès. Les lignes invalides ne sont pas effacées silencieusement. Les anciens noms de files sont migrés par renommage, sans suppression.
+Une réponse de lot ambiguë n’est jamais considérée comme un succès. Les lignes invalides ne sont pas effacées silencieusement. Les anciens noms de files ne sont plus migrés automatiquement : ils sont conservés pour une migration manuelle vérifiée, afin d’éviter de mélanger les files de deux comptes.
 
 ## Sécurité
 
-- les actions de configuration et de contrôle global sont réservées aux administrateurs ;
-- les requêtes cURL sont limitées à HTTP(S) ;
+- les actions de configuration et de contrôle global sont réservées aux administrateurs et protégées par CSRF ;
+- les requêtes cURL sont limitées à HTTP(S) et les redirections de l’API ne sont pas suivies ;
+- les URLs d’articles doivent avoir une destination publique, y compris après résolution DNS ;
 - les notifications distantes sont échappées ;
-- les URLs journalisées sont expurgées de leurs identifiants et paramètres ;
+- les URLs journalisées ne contiennent ni identifiants, ni query string, ni chemin sensible ;
+- les files, dead-letters, statuts et logs sont créés avec des permissions restrictives ;
 - les tokens ne doivent pas être placés dans les arguments des commandes.
 
 La validation des URLs ne remplace pas un contrôle réseau de sortie pour FlareSolverr ; voir [docs/OPERATIONS.md](docs/OPERATIONS.md) et l’exemple `deploy/freshrss/nogon-egress-proxy.env`.
