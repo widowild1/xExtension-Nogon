@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR=$(python3 - "${BASH_SOURCE[0]}" <<'PY'
+import os
+import sys
+print(os.path.dirname(os.path.realpath(sys.argv[1])))
+PY
+)
+PHP_BIN=$(python3 - "$SCRIPT_DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from drain_nogon_queue import php_binary
+print(php_binary())
+PY
+)
+
 FRESHRSS_USER="${FRESHRSS_USER:-}"
 USERNAME_RE='^([0-9A-Za-z_][0-9A-Za-z_.@-]{1,38}|[0-9A-Za-z]|_)$'
 if [[ -z "$FRESHRSS_USER" || ! "$FRESHRSS_USER" =~ $USERNAME_RE ]]; then
@@ -40,7 +54,7 @@ echo -e "${CYAN}=== DIAGNOSTIC SANTÉ FRESHRSS <-> NOGON ($(date '+%Y-%m-%d %H:%
 echo -e "\n${CYAN}1. Configuration & File d'attente${NC}"
 [[ -f "$CONFIG_FILE" ]] || { err "Configuration introuvable pour cet utilisateur."; exit 1; }
 
-if ! NOGON_CONFIG=$(php -r '
+if ! NOGON_CONFIG=$("$PHP_BIN" -r '
     $c = include $argv[1];
     $ext = $c["extensions"]["Nogon"] ?? $c["extensions"]["xExtension-Nogon"] ?? [];
     echo json_encode([

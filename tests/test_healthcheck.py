@@ -33,7 +33,13 @@ class HealthcheckTests(unittest.TestCase):
 
             self.write_executable(
                 fake_bin / "php",
-                "#!/usr/bin/env bash\nprintf '%s' '{\"api_url\":\"http://nogon.test\",\"endpoint_path\":\"/api/add\",\"api_token\":\"test-token\",\"api_origin\":\"http://nogon.test\"}'\n",
+                """#!/usr/bin/env bash
+if [[ "$#" -eq 2 && "$2" == *PHP_MAJOR_VERSION* ]]; then
+    printf '8.2'
+    exit 0
+fi
+printf '%s' '{"api_url":"http://nogon.test","endpoint_path":"/api/add","api_token":"test-token","api_origin":"http://nogon.test"}'
+""",
             )
             self.write_executable(
                 fake_bin / "systemctl",

@@ -14,6 +14,8 @@ import signal
 import ssl
 import socket
 import subprocess
+import shutil
+from functools import lru_cache
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -54,6 +56,68 @@ def _open_no_redirect(req, timeout, ssl_ctx):
 
 def is_valid_username(username):
     return isinstance(username, str) and USERNAME_RE.fullmatch(username) is not None
+
+
+def _apache_php_version(directories):
+    for directory in directories:
+        for extension in ("load", "conf"):
+            for path in sorted(glob.glob(os.path.join(directory, f"php*.{extension}"))):
+                try:
+                    with open(path, encoding="utf-8", errors="ignore") as handle:
+                        contents = handle.read()
+                except OSError:
+                    continue
+                match = re.search(r"libphp([0-9]+(?:\.[0-9]+)?)\.so", contents)
+                if match:
+                    return match.group(1)
+                match = re.fullmatch(r"php([0-9]+\.[0-9]+)\.(?:load|conf)", os.path.basename(path))
+                if match:
+                    return match.group(1)
+    return None
+
+
+def _php_version(binary):
+    if not binary or not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        return None
+    try:
+        output = subprocess.check_output(
+            [binary, "-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return output if re.fullmatch(r"[0-9]+\.[0-9]+", output) else None
+
+
+def detect_php_binary(current_binary=None, directories=None, override=None):
+    """Choisit le PHP du runtime FreshRSS/Apache, avec repli sur le PHP courant."""
+    current_binary = current_binary or shutil.which("php") or "php"
+    directories = ("/etc/apache2/mods-enabled", "/etc/apache2/mods-available") if directories is None else directories
+    override = os.getenv("FRESHRSS_PHP_BIN", "") if override is None else override
+    apache_version = _apache_php_version(directories)
+    candidates = []
+    if override:
+        candidates.append(override)
+    if apache_version:
+        for directory in dict.fromkeys((os.path.dirname(current_binary), "/usr/bin", "/usr/local/bin")):
+            if directory:
+                candidates.append(os.path.join(directory, f"php{apache_version}"))
+    candidates.append(current_binary)
+    for candidate in dict.fromkeys(candidates):
+        version = _php_version(candidate)
+        if version is None:
+            continue
+        if apache_version is not None and version != apache_version:
+            continue
+        return candidate
+    return current_binary
+
+
+@lru_cache(maxsize=1)
+def php_binary():
+    return detect_php_binary()
 
 
 def handle_sigterm(signum, frame):
@@ -216,7 +280,7 @@ def resolve_nogon_credentials(username, allow_env=False):
     """
     try:
         out = subprocess.check_output(
-            ["php", "-r", php_code, "--", username, DATA_DIR],
+            [php_binary(), "-r", php_code, "--", username, DATA_DIR],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
@@ -697,7 +761,7 @@ def resolve_flare_settings(username):
     """
     try:
         out = subprocess.check_output(
-            ["php", "-r", php_code, "--", username, DATA_DIR],
+            [php_binary(), "-r", php_code, "--", username, DATA_DIR],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
