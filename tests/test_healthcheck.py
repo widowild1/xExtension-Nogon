@@ -31,16 +31,15 @@ class HealthcheckTests(unittest.TestCase):
             config.parent.mkdir(parents=True)
             config.write_text("<?php return [];\n", encoding="utf-8")
 
-            self.write_executable(
-                fake_bin / "php",
-                """#!/usr/bin/env bash
+            php_stub = """#!/usr/bin/env bash
 if [[ "$#" -eq 2 && "$2" == *PHP_MAJOR_VERSION* ]]; then
     printf '8.2'
     exit 0
 fi
 printf '%s' '{"api_url":"http://nogon.test","endpoint_path":"/api/add","api_token":"test-token","api_origin":"http://nogon.test"}'
-""",
-            )
+"""
+            self.write_executable(fake_bin / "php", php_stub)
+            self.write_executable(fake_bin / "php8.2", php_stub)
             self.write_executable(
                 fake_bin / "systemctl",
                 """#!/usr/bin/env bash
